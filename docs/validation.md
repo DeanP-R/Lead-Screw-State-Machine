@@ -5,7 +5,7 @@
 - Recomputed SHA-256 for both recovery files and confirmed byte identity.
 - Inspected a derived AVR binary/disassembly; originals were not modified.
 - Compiled the Nano environment with PlatformIO 6.2.0 and Atmel AVR platform 5.3.0.
-- Firmware size: 11,852 bytes flash (38.6% of 30,720) and 544 bytes static RAM (26.6% of 2,048).
+- Firmware size: 9,718 bytes flash (31.6% of 30,720) and 542 bytes static RAM (26.5% of 2,048).
 - PlatformIO native tests cover known-frame CRC/round trip, invalid CRC, commissioning/sensor gates, both feedback signs, invalid measurements, deadband, final limits, travel-survey boundary/isolation rules, STOP in every motion state and encoder-stall fault latching.
 - Python tests cover signed little-endian framing, logger telemetry IDs/shared sequence, invalid-distance encoding and CRC.
 - `git diff --check` is used to detect whitespace errors.
@@ -24,7 +24,7 @@ No upload or hardware write was performed.
 
 - [ ] Motor stays disabled through reset, USB open/reconnect, sensor initialisation and fault entry.
 - [ ] Existing logger accepts commands and produces unchanged CSV columns at approximately 10 Hz.
-- [ ] VL53L0X validity/status packing matches the connected sensor across in-range and out-of-range cases.
+- [ ] VL6180X model ID `0xB4`, address `0x29`, validity/status packing and timeout marker match the connected sensor across in-range and out-of-range cases.
 - [ ] Positive/negative motor directions and encoder signs are measured.
 - [ ] Start boost starts reliably without unacceptable overshoot or L298N heating.
 - [ ] Approach PWM decelerates reliably and does not stall prematurely.

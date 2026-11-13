@@ -17,7 +17,7 @@ The Intel HEX was converted to a flat 32,768-byte analysis copy and inspected wi
 
 ### Confirmed findings
 
-- The image contains `VL53L0X not detected`, VL53L0X silicon-revision strings and `LIFTER CONTROL READY` at flash offsets around `0x4B1A`–`0x4B70`. The recovered implementation therefore used a VL53L0X-family driver.
+- The image contains `VL53L0X not detected`, VL53L0X silicon-revision strings and `LIFTER CONTROL READY` at flash offsets around `0x4B1A`–`0x4B70`. These strings confirm linked code or diagnostics, but physical inspection has since confirmed a VL6180X at address `0x29`; the strings do not establish the fitted sensor.
 - Frames are ten bytes: `AA`, command, sequence, signed little-endian 32-bit value, flags, CRC, `55`.
 - The CRC routine uses polynomial `0x07`, initial value zero, across bytes 1–7.
 - Response identifiers `0x80`–`0x88` are present and match ACK, NACK, STATUS, HOME_COMPLETE, MOVE_COMPLETE, FAULT, DISTANCE, ENCODER and SENSOR_DIAGNOSTIC in the Python logger.
@@ -30,7 +30,7 @@ The Intel HEX was converted to a flat 32,768-byte analysis copy and inspected wi
 
 ### Evidence-supported inferences
 
-- CSV diagnostics commonly contain raw `0x01B40000` with flags `0x06`; invalid samples include low-byte status values such as `0x07`, `0x0D`, `0x06` and `0x0B` with flags `0x03`. The replacement preserves this observed packing shape, but the original symbolic bit names cannot be recovered.
+- CSV diagnostics commonly contain raw `0x01B40000` with flags `0x06`; invalid samples include low-byte status values such as `0x07`, `0x0D`, `0x06` and `0x0B` with flags `0x03`. With the hardware now identified, this is consistent with VL6180X scaling `0x01`, model ID `0xB4`, and its native low-byte range status.
 - Constants `200` and `150` occur in motor-related code and are likely PWM values, but stripped machine code does not provide reliable original variable names or full intent.
 - Control-flow structure and behavior can be inferred from disassembly, but original C++ types, comments, identifiers and exact source layout cannot be recovered.
 
@@ -38,7 +38,7 @@ The Intel HEX was converted to a flat 32,768-byte analysis copy and inspected wi
 
 | Area | Earlier repository | Recovered image / logs | Replacement |
 |---|---|---|---|
-| ToF sensor | Adafruit VL6180X | VL53L0X strings and diagnostics | Pololu VL53L0X driver |
+| ToF sensor | Adafruit VL6180X | Ambiguous VL53L0X strings; VL6180X-like `0x01B400ss` diagnostics | Confirmed VL6180X; Pololu VL6180X driver |
 | Telemetry | No periodic distance/encoder/diagnostic stream | 10 Hz `0x86/0x87/0x88` triplets | Same IDs, cadence, ordering and sequence |
 | Homing | Blocking loops and delays | Source unavailable; motion diagnostics present | Promptly interruptible phased state machine |
 | Relative move | Blocking motor pulses | Timeout/stall evidence | Continuous ramped command with encoder target and watchdogs |
@@ -50,12 +50,12 @@ The Intel HEX was converted to a flat 32,768-byte analysis copy and inspected wi
 
 ## Applicability of the earlier audit
 
-The findings about blocking homing, absent software limits, assumed feedback direction, fixed pulse PWM, absolute-move stub, and missing telemetry apply to the **older source**, not automatically to the recovered firmware. Binary/log evidence disproves the old sensor and telemetry findings. The recovered source is unavailable, so its complete homing, limit, startup and tracking safety cannot be verified; the replacement addresses those requirements independently rather than claiming those bugs existed in the recovered image.
+The findings about blocking homing, absent software limits, assumed feedback direction, fixed pulse PWM, absolute-move stub, and missing telemetry apply to the **older source**, not automatically to the recovered firmware. Log evidence disproves the old telemetry finding, while physical inspection confirms the old repository was correct about the VL6180X hardware. The recovered source is unavailable, so its complete homing, limit, startup and tracking safety cannot be verified; the replacement addresses those requirements independently rather than claiming those bugs existed in the recovered image.
 
 ## Reconstruction and implementation plan
 
 1. Treat the recovered framing, response IDs, telemetry triplet/cadence and the Python logger as the compatibility authority.
-2. Replace the stale VL6180X integration with VL53L0X while retaining the observed diagnostic wire shape.
+2. Use the physically confirmed VL6180X with bounded I/O timeout, native status codes and the observed diagnostic wire shape.
 3. Separate pure protocol/control decisions from Arduino hardware code so feedback sign, invalid data, framing and bounds are host-testable.
 4. Make motor, homing and movement cooperative and interruptible; add start boost, ramp/approach PWM, encoder progress checks and timeouts.
 5. Require a valid home and verified software limits for normal movement; require all commissioning gates plus a known sensor feedback sign for tracking.

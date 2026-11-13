@@ -6,7 +6,7 @@
 - `protocol` / `comms`: pure frame codec plus resynchronising serial transport.
 - `motor_driver`: H-bridge direction, start boost, PWM transition and command watchdog.
 - `encoder`: quadrature decoding on INT1 and PCINT22.
-- `distance_sensor`: VL53L0X sampling, validation, median filter and raw diagnostics.
+- `distance_sensor`: VL6180X sampling, validation, median filter and raw diagnostics.
 - `homing`: cooperative seek, settle, backoff and zero phases.
 - `control_logic`: pure commissioning gates, feedback direction and bounded correction calculation.
 - `state_machine`: command arbitration, travel limits, motion watchdogs, tracking and latched faults.
@@ -53,7 +53,7 @@ This retains the existing no-limit-switch mechanism. A hard stop is used only to
 
 The controller intentionally uses explainable step control rather than PID:
 
-1. Sample at 100 ms and reject timeout, nonzero VL53L0X range status, or zero distance.
+1. Sample the VL6180X at 100 ms and reject I/O timeout or any nonzero native range-status code.
 2. Maintain a five-sample median and require three consecutive valid readings.
 3. Stop immediately on an invalid sample; latch SENSOR_TIMEOUT if valid data does not return within one second.
 4. Compute `target - filtered_distance`. Hold inside the deadband.

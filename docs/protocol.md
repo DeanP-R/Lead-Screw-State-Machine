@@ -43,9 +43,11 @@ All commands and responses use 10 bytes at 115,200 baud:
 | `85` | FAULT | encoder | fault code |
 | `86` | DISTANCE | mm or `-1` | bit 7 valid; low 4 bits state |
 | `87` | ENCODER | counts | low 4 bits state |
-| `88` | SENSOR_DIAGNOSTIC | observed raw packing | observed flags (`06` valid, `03` invalid) |
+| `88` | SENSOR_DIAGNOSTIC | VL6180X scaling/model/timeout/status packing | observed flags (`06` valid, `03` invalid) |
 
 When enabled, telemetry is sent every 100 ms in `86`, `87`, `88` order. All three frames share a sample sequence, which increments after the diagnostic frame. This matches `packet_sender_test_autolog.py` and its CSV association logic.
+
+The diagnostic value preserves the observed `0x01B400ss` form: bits 31–24 are the VL6180X range-scaling factor, bits 23–16 are model ID `0xB4`, bit 8 marks an I/O/measurement timeout, and bits 7–0 contain the native `VL6180X_ERROR_*` range status. A normal 1x valid measurement is `0x01B40000`.
 
 NACK reasons `01`–`06` retain their old meanings: bad CRC, unknown command, invalid state, not homed, out of range and busy. Extensions are `07` not commissioned and `08` sensor invalid. Older tools display unknown extension text but continue to parse the frame.
 

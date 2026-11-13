@@ -89,6 +89,7 @@ namespace Config
     constexpr unsigned long SENSOR_SAMPLE_INTERVAL_MS = 100;
     constexpr unsigned long SENSOR_TIMEOUT_MS = 1000;
     constexpr uint16_t SENSOR_IO_TIMEOUT_MS = 50;
+    constexpr uint8_t SENSOR_I2C_ADDRESS = 0x29;
     constexpr long TRACKING_COUNTS_PER_MM = 10;
     constexpr long TRACKING_MIN_CORRECTION_COUNTS = 5;
     constexpr long TRACKING_MAX_CORRECTION_COUNTS = 40;

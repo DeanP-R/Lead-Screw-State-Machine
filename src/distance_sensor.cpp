@@ -1,14 +1,16 @@
 #include <Wire.h>
-#include <VL53L0X.h>
+#include <VL6180X.h>
 
 #include "config.hpp"
 #include "distance_sensor.hpp"
 
 namespace
 {
-    VL53L0X sensor;
+    VL6180X sensor;
     SensorSample latest;
     bool initialised = false;
+    uint8_t modelId = 0xFF;
+    uint8_t rangeScaling = 0;
     unsigned long lastAttempt = 0;
     unsigned long lastValid = 0;
     uint16_t samples[Config::SENSOR_FILTER_SAMPLES] = {};
@@ -39,12 +41,24 @@ namespace
 bool initialiseDistanceSensor()
 {
     Wire.begin();
-    initialised = sensor.init();
+    sensor.setTimeout(Config::SENSOR_IO_TIMEOUT_MS);
+
+    // Pololu VL6180X::init() returns void, so identify the device and check
+    // the I2C transaction status before applying its mandatory settings.
+    modelId = sensor.readReg(VL6180X::IDENTIFICATION__MODEL_ID);
+    initialised = sensor.last_status == 0 &&
+        sensor.getAddress() == Config::SENSOR_I2C_ADDRESS && modelId == 0xB4;
     if (initialised)
     {
-        sensor.setTimeout(Config::SENSOR_IO_TIMEOUT_MS);
-        sensor.setMeasurementTimingBudget(33000);
+        sensor.init();
+        initialised = sensor.last_status == 0;
     }
+    if (initialised)
+    {
+        sensor.configureDefault();
+        initialised = sensor.last_status == 0;
+    }
+    rangeScaling = initialised ? sensor.getScaling() : 0;
     latest = SensorSample {};
     sampleCount = sampleIndex = consecutiveValid = 0;
     lastValid = 0;
@@ -66,9 +80,14 @@ void updateDistanceSensor(unsigned long now)
     }
 
     latest.distanceMm = sensor.readRangeSingleMillimeters();
-    latest.timedOut = sensor.timeoutOccurred();
-    latest.rangeStatus = static_cast<uint8_t>((sensor.readReg(0x14) & 0x78U) >> 3U);
-    latest.valid = !latest.timedOut && latest.rangeStatus == 0 && latest.distanceMm > 0;
+    const bool rangeReadFailed = sensor.last_status != 0;
+    const bool measurementTimedOut = sensor.timeoutOccurred();
+    const uint8_t status = sensor.readRangeStatus();
+    const bool statusReadFailed = sensor.last_status != 0;
+    latest.timedOut = measurementTimedOut || rangeReadFailed || statusReadFailed;
+    latest.rangeStatus = statusReadFailed ? 0xFF : status;
+    latest.valid = !latest.timedOut &&
+        latest.rangeStatus == VL6180X_ERROR_NONE;
     if (!latest.valid)
     {
         consecutiveValid = 0;
@@ -95,12 +114,17 @@ unsigned long getLastValidDistanceTime() { return lastValid; }
 
 int32_t getSensorDiagnosticRaw()
 {
-    // Recovered wire contract: 0x01B40000 with range status in the low byte.
-    return static_cast<int32_t>(0x01B40000UL | latest.rangeStatus);
+    // Preserve the observed 0x01B400ss shape using real VL6180X values:
+    // scaling, model ID 0xB4, timeout marker, and sensor range status.
+    const uint32_t timeoutMarker = latest.timedOut ? 0x00000100UL : 0;
+    return static_cast<int32_t>(
+        (static_cast<uint32_t>(rangeScaling) << 24U) |
+        (static_cast<uint32_t>(modelId) << 16U) |
+        timeoutMarker | latest.rangeStatus);
 }
 
 uint8_t getSensorDiagnosticFlags()
 {
-    // Preserve observed logger values; their original bit names are unknown.
+    // Preserve the diagnostic flags consumed by the existing logger.
     return latest.valid ? 0x06 : 0x03;
 }
