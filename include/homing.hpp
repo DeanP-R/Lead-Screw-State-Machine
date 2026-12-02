@@ -15,12 +15,13 @@ enum class HomingResult : uint8_t
     BackoffStall = 0x07,
     BackoffTimeout = 0x08,
     ZeroingFailed = 0x09,
-    Cancelled = 0x0A
+    Cancelled = 0x0A, ReferenceCandidate = 0x0B
 };
 
 bool startHoming(unsigned long now);
 HomingResult updateHoming(unsigned long now);
 void cancelHoming();
 bool isHomingActive();
+bool acceptHomeReference();
 bool isHomed();
 void invalidateHome();

@@ -21,16 +21,61 @@ namespace
     unsigned long lastTelemetry = 0;
     unsigned long operationStart = 0;
     unsigned long lastProgressTime = 0;
-    unsigned long trackingReadyTime = 0;
+    unsigned long trackingSettledFrom = 0;
+    bool trackingSettling = false;
     unsigned long lastTrackingSample = 0;
     long moveTarget = 0;
     long lastProgressPosition = 0;
     bool trackingMove = false;
     enum class MotionMode : uint8_t { Normal, CommissioningJog, TravelSurvey };
     MotionMode motionMode = MotionMode::Normal;
-    bool startupTrackingPending = false;
+    unsigned long lastCommunication = 0;
+    unsigned long lastUsableDistance = 0;
+    long observedPosition = 0;
+    int32_t recentDisplacement = 0;
+    uint8_t operationCommand = 0;
+    LifterState previousState = LifterState::Idle;
+    uint16_t transitions = 0;
+    uint16_t faultOccurrences = 0;
 
-    long absoluteLong(long value) { return value < 0 ? -value : value; }
+    struct FaultSnapshot
+    {
+        int32_t position, displacement, target, sensorAge, elapsed;
+        uint8_t code, state, command, sequence, output, pwm, flags;
+    };
+    FaultSnapshot snapshot = {};
+
+    int32_t boundedInt32(int64_t value)
+    {
+        if (value > INT32_MAX) return INT32_MAX;
+        if (value < INT32_MIN) return INT32_MIN;
+        return static_cast<int32_t>(value);
+    }
+
+    void enterState(LifterState next)
+    {
+        if (next == state) return;
+        previousState = state;
+        state = next;
+        if (transitions != UINT16_MAX) ++transitions;
+    }
+
+    int32_t sampleAge(unsigned long now)
+    {
+        const SensorSample& sample = getLatestSensorSample();
+        if (sample.rangeStatus == 0xFF && !sample.timedOut) return -1;
+        return boundedInt32(static_cast<uint32_t>(now - sample.timestamp));
+    }
+
+    uint8_t healthFlags(unsigned long now)
+    {
+        return (isHomed() ? 1 : 0) | (getLatestSensorSample().valid ? 2 : 0) |
+            (hasFreshValidDistance(now) ? 4 : 0) |
+            (static_cast<uint32_t>(now - lastCommunication) >=
+             Config::COMMUNICATION_TIMEOUT_MS ? 8 : 0);
+    }
+
+    int64_t absoluteLong(int64_t value) { return value < 0 ? -value : value; }
 
     FaultCode homingFault(HomingResult result)
     {
@@ -50,14 +95,31 @@ namespace
 
     void latchFault(FaultCode code)
     {
+        if (state == LifterState::Fault)
+        {
+            stopMotor();
+            return;
+        }
+        const unsigned long now = millis();
+        snapshot.position = getEncoderPosition();
+        snapshot.displacement = recentDisplacement;
+        snapshot.target = moveTarget;
+        snapshot.sensorAge = sampleAge(now);
+        snapshot.elapsed = boundedInt32(static_cast<uint32_t>(now - operationStart));
+        snapshot.code = static_cast<uint8_t>(code);
+        snapshot.state = static_cast<uint8_t>(state);
+        snapshot.command = operationCommand;
+        snapshot.sequence = operationSequence;
+        snapshot.output = static_cast<uint8_t>(getMotorDirection());
+        snapshot.pwm = getAppliedPwm();
+        snapshot.flags = healthFlags(now);
+        if (faultOccurrences != UINT16_MAX) ++faultOccurrences;
         stopMotor();
         cancelHoming();
         fault = code;
-        state = LifterState::Fault;
+        enterState(LifterState::Fault);
         trackingMove = false;
-        // A critical motion fault makes the reference untrustworthy.
-        if (code != FaultCode::SensorTimeout &&
-            code != FaultCode::TrackingDiverging) invalidateHome();
+        invalidateHome();
         sendPacket(Response::Fault, operationSequence, getEncoderPosition(),
                    static_cast<uint8_t>(code));
     }
@@ -103,7 +165,29 @@ namespace
             latchFault(FaultCode::TravelLimit);
             return false;
         }
-        const long remaining = moveTarget - position;
+        const int64_t remaining = static_cast<int64_t>(moveTarget) - position;
+        const MotorDirection direction = getMotorDirection();
+        const int64_t progress = (static_cast<int64_t>(position) - lastProgressPosition) *
+            (direction == MotorDirection::Positive ? 1 : -1);
+        if (direction != MotorDirection::Stopped && progress <= -Config::MOVE_MIN_PROGRESS_COUNTS)
+        {
+            latchFault(FaultCode::MoveReverse);
+            return false;
+        }
+        const unsigned long stallTime = motionMode == MotionMode::TravelSurvey
+            ? Config::TRAVEL_SURVEY_STALL_TIME_MS : Config::MOVE_STALL_TIME_MS;
+        const unsigned long moveTimeout = motionMode == MotionMode::TravelSurvey
+            ? Config::TRAVEL_SURVEY_TIMEOUT_MS : Config::MOVE_TIMEOUT_MS;
+        if (static_cast<uint32_t>(now - operationStart) >= moveTimeout)
+        {
+            latchFault(FaultCode::MoveTimeout);
+            return false;
+        }
+        if (static_cast<uint32_t>(now - lastProgressTime) >= stallTime)
+        {
+            latchFault(FaultCode::MoveStall);
+            return false;
+        }
         const bool reached = absoluteLong(remaining) <= Config::MOVE_TOLERANCE_COUNTS ||
             (getMotorDirection() == MotorDirection::Positive && remaining < 0) ||
             (getMotorDirection() == MotorDirection::Negative && remaining > 0);
@@ -121,33 +205,18 @@ namespace
         }
         if (absoluteLong(remaining) <= Config::MOVE_DECEL_WINDOW_COUNTS)
             commandMotor(getMotorDirection(), Config::MOTOR_APPROACH_PWM, now);
-        if (absoluteLong(position - lastProgressPosition) >=
-            Config::MOVE_MIN_PROGRESS_COUNTS)
+        if (progress >= Config::MOVE_MIN_PROGRESS_COUNTS)
         {
             lastProgressPosition = position;
             lastProgressTime = now;
             finishMotorStartBoost();
-        }
-        const unsigned long stallTime = motionMode == MotionMode::TravelSurvey
-            ? Config::TRAVEL_SURVEY_STALL_TIME_MS : Config::MOVE_STALL_TIME_MS;
-        const unsigned long moveTimeout = motionMode == MotionMode::TravelSurvey
-            ? Config::TRAVEL_SURVEY_TIMEOUT_MS : Config::MOVE_TIMEOUT_MS;
-        if (now - lastProgressTime >= stallTime)
-        {
-            latchFault(FaultCode::MoveStall);
-            return false;
-        }
-        if (now - operationStart >= moveTimeout)
-        {
-            latchFault(FaultCode::MoveTimeout);
-            return false;
         }
         return false;
     }
 
     void sendTelemetry(unsigned long now)
     {
-        if (!telemetryEnabled || now - lastTelemetry < Config::TELEMETRY_INTERVAL_MS)
+        if (!telemetryEnabled || static_cast<uint32_t>(now - lastTelemetry) < Config::TELEMETRY_INTERVAL_MS)
             return;
         lastTelemetry = now;
         const SensorSample& sample = getLatestSensorSample();
@@ -169,26 +238,39 @@ namespace
             latchFault(FaultCode::TravelLimit);
             return;
         }
+        if (!hasFreshValidDistance(now))
+        {
+            if (static_cast<uint32_t>(now - lastUsableDistance) >= Config::SENSOR_TIMEOUT_MS)
+                latchFault(FaultCode::SensorTimeout);
+            else
+            {
+                if (trackingMove)
+                {
+                    trackingSettledFrom = now;
+                    trackingSettling = true;
+                }
+                stopMotor();
+                trackingMove = false;
+            }
+            return;
+        }
+        lastUsableDistance = getLastValidDistanceTime();
         if (trackingMove)
         {
             if (updateMove(now) && state != LifterState::Fault)
             {
                 trackingMove = false;
-                trackingReadyTime = now + Config::TRACKING_SETTLE_MS;
+                trackingSettledFrom = now;
+                trackingSettling = true;
             }
             return;
         }
-        if (!hasFreshValidDistance(now))
-        {
-            stopMotor();
-            const unsigned long lastValid = getLastValidDistanceTime();
-            if ((lastValid == 0 && now - operationStart >= Config::SENSOR_TIMEOUT_MS) ||
-                (lastValid != 0 && now - lastValid >= Config::SENSOR_TIMEOUT_MS))
-                latchFault(FaultCode::SensorTimeout);
-            return;
-        }
         const SensorSample& sample = getLatestSensorSample();
-        if (now < trackingReadyTime || sample.timestamp == lastTrackingSample) return;
+        if (trackingSettling && static_cast<uint32_t>(sample.timestamp - trackingSettledFrom) >
+            static_cast<uint32_t>(now - trackingSettledFrom)) return;
+        if ((trackingSettling && static_cast<uint32_t>(sample.timestamp - trackingSettledFrom) <
+            Config::TRACKING_SETTLE_MS) || sample.timestamp == lastTrackingSample) return;
+        trackingSettling = false;
         lastTrackingSample = sample.timestamp;
         const ControlLogic::Correction correction = ControlLogic::trackingCorrection(
             getEncoderPosition(), true, getFilteredDistance(), getTrackingStandoff(),
@@ -224,7 +306,20 @@ namespace
 void initialiseStateMachine(bool sensorInitialised, unsigned long now)
 {
     stopMotor();
+    cancelHoming();
     invalidateHome();
+    trackingMove = false;
+    trackingSettling = false;
+    lastCommunication = now;
+    operationStart = now;
+    operationSequence = 0;
+    operationCommand = 0;
+    moveTarget = 0;
+    observedPosition = getEncoderPosition();
+    recentDisplacement = 0;
+    transitions = faultOccurrences = 0;
+    previousState = LifterState::Idle;
+    snapshot = {};
     resetTrackingMonitor();
     telemetryEnabled = false;
     fault = FaultCode::None;
@@ -237,40 +332,84 @@ void initialiseStateMachine(bool sensorInitialised, unsigned long now)
         return;
     }
     if (Config::AUTO_HOME_ON_STARTUP && Config::COMMISSIONING_COMPLETE &&
-        Config::MOTOR_DIRECTION_VERIFIED) requestHoming(0, now);
-    startupTrackingPending = Config::AUTO_TRACK_ON_STARTUP &&
-        prerequisitesExceptSensor();
-    if (startupTrackingPending && state == LifterState::Idle && !isHomed())
+        Config::MOTOR_DIRECTION_VERIFIED && Config::HOMING_VERIFIED)
         requestHoming(0, now);
 }
 
 void updateStateMachine(unsigned long now)
 {
+    if (consumeEncoderOverflow() && state != LifterState::Fault)
+        latchFault(FaultCode::EncoderDiscontinuity);
     updateMotor(now);
     updateDistanceSensor(now);
+    if (consumeMotorCutoff())
+    {
+        reportControlCutoff();
+        return;
+    }
+    const long position = getEncoderPosition();
+    if (position != observedPosition)
+    {
+        if (state == LifterState::HomeCandidate)
+            latchFault(FaultCode::HomingZeroing);
+        const int64_t delta = static_cast<int64_t>(position) - observedPosition;
+        recentDisplacement = boundedInt32(delta);
+        observedPosition = position;
+        // Reject discontinuities larger than the widest allowed homing seek.
+        // A physical encoder-rate limit requires commissioning measurements.
+        if (absoluteLong(delta) > Config::HOME_MAX_SEEK_COUNTS && state != LifterState::Fault)
+            latchFault(FaultCode::EncoderDiscontinuity);
+    }
+    if ((state == LifterState::Idle || state == LifterState::HomeCandidate ||
+         (state == LifterState::Tracking && !trackingMove)) && isMotorRunning())
+        latchFault(FaultCode::InvalidState);
     if (state == LifterState::Homing)
     {
         const HomingResult result = updateHoming(now);
-        if (result == HomingResult::Success)
+        if (result == HomingResult::ReferenceCandidate)
         {
-            state = LifterState::Idle;
-            sendPacket(Response::HomeComplete, operationSequence, getEncoderPosition());
+            enterState(LifterState::HomeCandidate);
+            sendPacket(Response::HomeCandidate, operationSequence, getEncoderPosition());
         }
         else if (result != HomingResult::InProgress)
             latchFault(homingFault(result));
     }
     else if (state == LifterState::Moving)
     {
-        if (updateMove(now) && state != LifterState::Fault) state = LifterState::Idle;
+        if (updateMove(now) && state != LifterState::Fault) enterState(LifterState::Idle);
     }
     else if (state == LifterState::Tracking) updateTracking(now);
-    else if (state == LifterState::Idle && startupTrackingPending && isHomed() &&
-             hasFreshValidDistance(now))
-    {
-        startupTrackingPending = false;
-        requestStartTracking(0, now);
-    }
+    else if (state != LifterState::Idle && state != LifterState::Fault &&
+             state != LifterState::HomeCandidate)
+        latchFault(FaultCode::InvalidState);
     sendTelemetry(now);
+}
+
+void renewCommunication(unsigned long now) { lastCommunication = now; }
+
+void checkCommunication(unsigned long now)
+{
+    if ((state == LifterState::Moving || state == LifterState::Homing ||
+         state == LifterState::HomeCandidate || state == LifterState::Tracking) &&
+        static_cast<uint32_t>(now - lastCommunication) >= Config::COMMUNICATION_TIMEOUT_MS)
+        latchFault(FaultCode::CommunicationTimeout);
+}
+
+void reportControlCutoff() { latchFault(FaultCode::ControlCutoff); }
+
+RequestResult confirmHome(uint8_t sequence, unsigned long)
+{
+    if (state != LifterState::HomeCandidate || sequence != operationSequence)
+        return RequestResult::InvalidState;
+    if (!acceptHomeReference())
+    {
+        latchFault(FaultCode::HomingZeroing);
+        return RequestResult::InvalidState;
+    }
+    observedPosition = getEncoderPosition();
+    enterState(LifterState::Idle);
+    sendPacket(Response::HomeComplete, sequence, getEncoderPosition());
+    return RequestResult::Accepted;
 }
 
 RequestResult requestHoming(uint8_t sequence, unsigned long now)
@@ -279,8 +418,12 @@ RequestResult requestHoming(uint8_t sequence, unsigned long now)
     if (state != LifterState::Idle) return RequestResult::Busy;
     if (!Config::MOTOR_DIRECTION_VERIFIED) return RequestResult::NotCommissioned;
     operationSequence = sequence;
+    operationCommand = static_cast<uint8_t>(Command::Home);
+    operationStart = now;
+    moveTarget = 0; // Homing is phase-driven and has no absolute target.
     if (!startHoming(now)) return RequestResult::InvalidState;
-    state = LifterState::Homing;
+    enterState(LifterState::Homing);
+    renewCommunication(now);
     return RequestResult::Accepted;
 }
 
@@ -293,26 +436,35 @@ RequestResult requestMoveAbsolute(uint8_t sequence, long target, unsigned long n
     if (!ControlLogic::withinLimits(target, Config::TRAVEL_MIN_COUNTS,
                                     Config::TRAVEL_MAX_COUNTS))
         return RequestResult::OutOfRange;
-    if (absoluteLong(target - getEncoderPosition()) <= Config::MOVE_TOLERANCE_COUNTS)
+    const long position = getEncoderPosition();
+    if (!ControlLogic::withinLimits(position, Config::TRAVEL_MIN_COUNTS, Config::TRAVEL_MAX_COUNTS))
+        return RequestResult::OutOfRange;
+    if (absoluteLong(static_cast<int64_t>(target) - position) <= Config::MOVE_TOLERANCE_COUNTS)
     {
         sendPacket(Response::MoveComplete, sequence, getEncoderPosition());
         return RequestResult::Accepted;
     }
-    state = LifterState::Moving;
+    enterState(LifterState::Moving);
+    renewCommunication(now);
+    operationCommand = static_cast<uint8_t>(Command::MoveAbsolute);
     startMove(target, sequence, now, false);
     return RequestResult::Accepted;
 }
 
 RequestResult requestMoveRelative(uint8_t sequence, long offset, unsigned long now)
 {
+    if (state == LifterState::Fault) return RequestResult::InvalidState;
+    if (state != LifterState::Idle) return RequestResult::Busy;
     if (!isHomed() && Config::COMMISSIONING_JOG_ENABLED)
     {
-        if (state != LifterState::Idle) return RequestResult::Busy;
         if (offset == 0 || absoluteLong(offset) > Config::COMMISSIONING_MAX_JOG_COUNTS)
             return RequestResult::OutOfRange;
         // The temporary encoder origin bounds a supervised commissioning jog.
         setEncoderPosition(0);
-        state = LifterState::Moving;
+        observedPosition = 0;
+        enterState(LifterState::Moving);
+        renewCommunication(now);
+        operationCommand = static_cast<uint8_t>(Command::MoveRelative);
         startMove(offset, sequence, now, false, MotionMode::CommissioningJog);
         return RequestResult::Accepted;
     }
@@ -337,7 +489,9 @@ RequestResult requestMoveRelative(uint8_t sequence, long offset, unsigned long n
                 Config::TRAVEL_SURVEY_MAX_COUNTS);
         if (decision.status == ControlLogic::TravelSurveyStatus::Accepted)
         {
-            state = LifterState::Moving;
+            enterState(LifterState::Moving);
+            renewCommunication(now);
+            operationCommand = static_cast<uint8_t>(Command::MoveRelative);
             startMove(decision.targetPosition, sequence, now, false,
                       MotionMode::TravelSurvey);
             return RequestResult::Accepted;
@@ -355,7 +509,10 @@ RequestResult requestMoveRelative(uint8_t sequence, long offset, unsigned long n
     if (candidate < LONG_MIN || candidate > LONG_MAX)
         return RequestResult::OutOfRange;
     const long target = static_cast<long>(candidate);
-    return requestMoveAbsolute(sequence, target, now);
+    const RequestResult result = requestMoveAbsolute(sequence, target, now);
+    if (result == RequestResult::Accepted && state == LifterState::Moving)
+        operationCommand = static_cast<uint8_t>(Command::MoveRelative);
+    return result;
 }
 
 RequestResult requestStartTracking(uint8_t sequence, unsigned long now)
@@ -367,11 +524,15 @@ RequestResult requestStartTracking(uint8_t sequence, unsigned long now)
     if (!hasFreshValidDistance(now)) return RequestResult::SensorInvalid;
     operationSequence = sequence;
     operationStart = now;
-    trackingReadyTime = now;
+    operationCommand = static_cast<uint8_t>(Command::StartTracking);
+    moveTarget = getEncoderPosition();
+    lastUsableDistance = getLastValidDistanceTime();
+    trackingSettling = false;
+    renewCommunication(now);
     lastTrackingSample = 0;
     trackingMove = false;
     resetTrackingMonitor();
-    state = LifterState::Tracking;
+    enterState(LifterState::Tracking);
     return RequestResult::Accepted;
 }
 
@@ -380,7 +541,7 @@ RequestResult requestStopTracking()
     if (state != LifterState::Tracking) return RequestResult::InvalidState;
     stopMotor();
     trackingMove = false;
-    state = LifterState::Idle;
+    enterState(LifterState::Idle);
     return RequestResult::Accepted;
 }
 
@@ -389,18 +550,19 @@ void requestStop()
     stopMotor();
     cancelHoming();
     trackingMove = false;
-    startupTrackingPending = false;
-    if (state != LifterState::Fault) state = LifterState::Idle;
+    if (state != LifterState::Fault) enterState(LifterState::Idle);
 }
 
 bool clearFault()
 {
     if (state != LifterState::Fault) return false;
     stopMotor();
+    if (fault == FaultCode::SensorTimeout && !hasFreshValidDistance(millis()))
+        return false;
     if (fault == FaultCode::SensorInitialisation && !initialiseDistanceSensor())
         return false;
     fault = FaultCode::None;
-    state = LifterState::Idle;
+    enterState(LifterState::Idle);
     invalidateHome();
     resetTrackingMonitor();
     return true;
@@ -414,10 +576,40 @@ FaultCode getFaultCode() { return fault; }
 #ifdef UNIT_TEST
 void testBeginMove(long target, unsigned long now, bool travelSurvey)
 {
-    state = LifterState::Moving;
+    enterState(LifterState::Moving);
+    renewCommunication(now);
     startMove(target, 0, now, false,
               travelSurvey ? MotionMode::TravelSurvey : MotionMode::Normal);
 }
 
 void testSetLifterState(LifterState newState) { state = newState; }
 #endif
+
+bool readDiagnostic(uint8_t page, unsigned long now, int32_t& value, uint8_t& flags)
+{
+    switch (page)
+    {
+        case 1: value = getEncoderPosition(); flags = healthFlags(now); break;
+        case 2: value = recentDisplacement; flags = static_cast<uint8_t>(state); break;
+        case 3: value = moveTarget; flags = operationCommand; break;
+        case 4: value = sampleAge(now); flags = getLatestSensorSample().rangeStatus; break;
+        case 5:
+            value = boundedInt32(static_cast<uint32_t>(now - operationStart));
+            flags = operationSequence;
+            break;
+        case 6: value = getAppliedPwm(); flags = static_cast<uint8_t>(getMotorDirection()); break;
+        case 7:
+            value = transitions;
+            flags = (static_cast<uint8_t>(previousState) << 4) | static_cast<uint8_t>(state);
+            break;
+        case 8: value = faultOccurrences; flags = static_cast<uint8_t>(fault); break;
+        case 9: value = snapshot.position; flags = snapshot.code; break;
+        case 10: value = snapshot.displacement; flags = snapshot.state; break;
+        case 11: value = snapshot.target; flags = snapshot.command; break;
+        case 12: value = snapshot.elapsed; flags = snapshot.sequence; break;
+        case 13: value = snapshot.sensorAge; flags = snapshot.flags; break;
+        case 14: value = snapshot.pwm; flags = snapshot.output; break;
+        default: return false;
+    }
+    return true;
+}

@@ -51,6 +51,7 @@ unsigned long getLastValidDistanceTime() { return 0; }
 int32_t getSensorDiagnosticRaw() { return 0; }
 uint8_t getSensorDiagnosticFlags() { return 3; }
 
+bool acceptHomeReference() { return false; }
 bool startHoming(unsigned long) { return false; }
 HomingResult updateHoming(unsigned long) { return HomingResult::Cancelled; }
 void cancelHoming() {}
@@ -68,3 +69,9 @@ void sendAck(uint8_t) {}
 void sendNack(uint8_t, NackReason) {}
 void initialiseComms() {}
 PacketStatus receivePacket(Packet&, uint8_t&) { return PacketStatus::NoPacket; }
+
+bool consumeEncoderOverflow() { return false; }
+
+unsigned long millis() { return 0; }
+
+bool consumeMotorCutoff() { return false; }

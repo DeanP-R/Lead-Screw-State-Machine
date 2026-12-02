@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <avr/interrupt.h>
+#include <util/atomic.h>
+#include <stdint.h>
 
 #include "config.hpp"
 #include "motor_driver.hpp"
@@ -8,7 +10,8 @@
 
 namespace
 {
-    volatile long encoderPosition = 0;
+    volatile int32_t encoderPosition = 0;
+    volatile bool encoderOverflow = false;
     volatile uint8_t lastEncoded = 0;
 
     /*
@@ -73,21 +76,32 @@ void initialiseEncoder()
     PCMSK2 |= (1 << PCINT22); // PD6 = Arduino digital pin 6
 }
 
-long getEncoderPosition(){
-  noInterrupts();
-  long position = encoderPosition;
-  interrupts();
-
-  return position;
+long getEncoderPosition()
+{
+    long position;
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { position = encoderPosition; }
+    return position;
 }
 
-void setEncoderPosition(long position){
-  noInterrupts();
-  encoderPosition = position;
-  lastEncoded =
-      (digitalRead(Config::ENCODER_A) << 1) |
-      digitalRead(Config::ENCODER_B);
-  interrupts();
+void setEncoderPosition(long position)
+{
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        encoderPosition = position;
+        lastEncoded = (digitalRead(Config::ENCODER_A) << 1) |
+            digitalRead(Config::ENCODER_B);
+    }
+}
+
+bool consumeEncoderOverflow()
+{
+    bool overflow;
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        overflow = encoderOverflow;
+        encoderOverflow = false;
+    }
+    return overflow;
 }
 
 void readEncoder(){
@@ -97,7 +111,11 @@ void readEncoder(){
 
   const uint8_t index = (lastEncoded << 2) | encoded;
 
-  encoderPosition += transitionTable[index];
+  const int8_t step = transitionTable[index];
+  if (!encoderPositionCanStep(encoderPosition, step))
+      encoderOverflow = true;
+  else
+      encoderPosition += step;
 
   lastEncoded = encoded;
 }

@@ -5,7 +5,7 @@
 enum class LifterState : uint8_t
 {
     Idle = 0, Homing = 1, Moving = 2, Tracking = 3,
-    Stopping = 4, Fault = 5
+    Stopping = 4, Fault = 5, HomeCandidate = 6
 };
 
 enum class FaultCode : uint8_t
@@ -26,6 +26,11 @@ enum class FaultCode : uint8_t
     MoveTimeout = 0x21,
     TravelLimit = 0x22,
     MotorCommandTimeout = 0x23,
+    MoveReverse = 0x24,
+    ControlCutoff = 0x25,
+    CommunicationTimeout = 0x26,
+    InvalidState = 0x27,
+    EncoderDiscontinuity = 0x28,
     SensorTimeout = 0x30,
     TrackingAtLimit = 0x31,
     TrackingDiverging = 0x32
@@ -39,6 +44,10 @@ enum class RequestResult : uint8_t
 
 void initialiseStateMachine(bool sensorInitialised, unsigned long now);
 void updateStateMachine(unsigned long now);
+void checkCommunication(unsigned long now);
+void renewCommunication(unsigned long now);
+void reportControlCutoff();
+RequestResult confirmHome(uint8_t sequence, unsigned long now);
 RequestResult requestHoming(uint8_t sequence, unsigned long now);
 RequestResult requestMoveAbsolute(uint8_t sequence, long target, unsigned long now);
 RequestResult requestMoveRelative(uint8_t sequence, long offset, unsigned long now);
@@ -55,3 +64,5 @@ FaultCode getFaultCode();
 void testBeginMove(long target, unsigned long now, bool travelSurvey = false);
 void testSetLifterState(LifterState state);
 #endif
+
+bool readDiagnostic(uint8_t page, unsigned long now, int32_t& value, uint8_t& flags);

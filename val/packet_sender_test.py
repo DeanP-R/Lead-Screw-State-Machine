@@ -27,6 +27,7 @@ Commands:
 
 import serial
 import time
+from lifter_diagnostics import fault_name, NACKS
 
 
 START_BYTE = 0xAA
@@ -209,7 +210,7 @@ class PacketSender:
 
 
 def describe_nack(flags):
-    return NACK_REASONS.get(flags, f"Unknown NACK reason 0x{flags:02X}.")
+    return NACK_REASONS.get(flags, NACKS.get(flags, f"Unknown NACK reason 0x{flags:02X}."))
 
 
 def print_packet_fields(label, command, sequence, value, flags, crc):
@@ -304,7 +305,7 @@ def send_command(sender, command, sequence, value=0, flags=0):
     elif comp_command == RESPONSE_FAULT:
         print("Command failed.")
         print(f"Encoder position at fault: {comp_value}")
-        print(f"Fault code: 0x{comp_flags:02X}")
+        print(f"Fault: {fault_name(comp_flags)}")
 
     else:
         print(f"Unexpected completion response: 0x{comp_command:02X}")

@@ -19,6 +19,7 @@ namespace Config
     constexpr bool FEEDBACK_DIRECTION_VERIFIED = false;
     constexpr bool AUTO_HOME_ON_STARTUP = false;
     constexpr bool AUTO_TRACK_ON_STARTUP = false;
+    static_assert(!AUTO_TRACK_ON_STARTUP, "Tracking requires confirmed home and explicit START");
     // Temporarily enable only for supervised, short direction-check jogs.
     constexpr bool COMMISSIONING_JOG_ENABLED = false;
     constexpr long COMMISSIONING_MAX_JOG_COUNTS = 100;
@@ -62,6 +63,8 @@ namespace Config
     constexpr unsigned long MOTOR_START_BOOST_MS = 120;
     constexpr unsigned long MOTOR_RAMP_INTERVAL_MS = 20;
     constexpr uint8_t MOTOR_RAMP_STEP = 5;
+    constexpr uint8_t CONTROL_CUTOFF_MS = 150;
+    constexpr uint32_t COMMUNICATION_TIMEOUT_MS = 1500;
     constexpr unsigned long MOTOR_COMMAND_TIMEOUT_MS = 8000;
 
     constexpr long MOVE_TOLERANCE_COUNTS = 5;
@@ -89,6 +92,17 @@ namespace Config
     constexpr unsigned long SENSOR_SAMPLE_INTERVAL_MS = 100;
     constexpr unsigned long SENSOR_TIMEOUT_MS = 1000;
     constexpr uint16_t SENSOR_IO_TIMEOUT_MS = 50;
+    constexpr uint32_t WIRE_TIMEOUT_US = 3000;
+    static_assert(SENSOR_FILTER_SAMPLES > 0 && SENSOR_FILTER_SAMPLES <= 127,
+                  "Invalid median size");
+    static_assert(SENSOR_VALID_SAMPLES_REQUIRED > 0 &&
+                  SENSOR_VALID_SAMPLES_REQUIRED <= SENSOR_FILTER_SAMPLES,
+                  "Invalid sensor streak");
+    static_assert(TRAVEL_MIN_COUNTS < TRAVEL_MAX_COUNTS &&
+                  TRAVEL_MIN_COUNTS <= 0 && TRAVEL_MAX_COUNTS >= 0,
+                  "Invalid referenced travel");
+    static_assert(HOME_SEEK_ENCODER_DIRECTION == 1 || HOME_SEEK_ENCODER_DIRECTION == -1,
+                  "Invalid home direction");
     constexpr uint8_t SENSOR_I2C_ADDRESS = 0x29;
     constexpr long TRACKING_COUNTS_PER_MM = 10;
     constexpr long TRACKING_MIN_CORRECTION_COUNTS = 5;
@@ -97,5 +111,20 @@ namespace Config
     constexpr uint8_t TRACKING_MAX_NON_IMPROVING_CORRECTIONS = 8;
     constexpr uint16_t TRACKING_MIN_IMPROVEMENT_MM = 1;
 
+    static_assert(MOVE_MIN_PROGRESS_COUNTS > 0 && HOME_MIN_PROGRESS_COUNTS > 0 &&
+                  TRACKING_MIN_CORRECTION_COUNTS > 0 &&
+                  TRACKING_MAX_CORRECTION_COUNTS >= TRACKING_MIN_CORRECTION_COUNTS &&
+                  TRACKING_COUNTS_PER_MM > 0, "Invalid motion thresholds");
+
     constexpr unsigned long TELEMETRY_INTERVAL_MS = 100;
+
+    static_assert(WIRE_TIMEOUT_US > 0 && SENSOR_IO_TIMEOUT_MS > 0 &&
+                  SENSOR_TIMEOUT_MS > SENSOR_SAMPLE_INTERVAL_MS &&
+                  CONTROL_CUTOFF_MS > 0 && COMMUNICATION_TIMEOUT_MS > CONTROL_CUTOFF_MS,
+                  "Invalid timeout configuration");
+    static_assert(HOME_BACKOFF_COUNTS > 0 && HOME_MAX_SEEK_COUNTS >= HOME_INITIAL_MOVEMENT_COUNTS &&
+                  HOME_INITIAL_MOVEMENT_COUNTS >= HOME_MIN_PROGRESS_COUNTS &&
+                  MOVE_TIMEOUT_MS > MOVE_STALL_TIME_MS &&
+                  TRAVEL_SURVEY_TIMEOUT_MS > TRAVEL_SURVEY_STALL_TIME_MS,
+                  "Invalid homing or movement bounds");
 }

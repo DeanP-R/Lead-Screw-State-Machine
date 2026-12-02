@@ -52,10 +52,10 @@ namespace ControlLogic
     {
         CorrectionStatus status;
         long targetPosition;
-        int16_t errorMm;
+        int32_t errorMm;
 
         Correction(CorrectionStatus correctionStatus, long position,
-                   int16_t error)
+                   int32_t error)
             : status(correctionStatus), targetPosition(position),
               errorMm(error) {}
     };

@@ -13,3 +13,10 @@ bool isMotorRunning();
 MotorDirection getMotorDirection();
 uint8_t getAppliedPwm();
 unsigned long getMotorCommandStartTime();
+
+// Timer 2 enforces this lease while interrupts are running.
+void serviceMotorControl();
+bool consumeMotorCutoff();
+#ifdef UNIT_TEST
+void testMotorTimerTick();
+#endif

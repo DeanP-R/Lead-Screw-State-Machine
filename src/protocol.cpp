@@ -44,7 +44,8 @@ namespace Protocol
             (static_cast<uint32_t>(frame[4]) << 8U) |
             (static_cast<uint32_t>(frame[5]) << 16U) |
             (static_cast<uint32_t>(frame[6]) << 24U);
-        packet.value = static_cast<int32_t>(value);
+        packet.value = value <= INT32_MAX ? static_cast<int32_t>(value)
+            : -1 - static_cast<int32_t>(UINT32_MAX - value);
         packet.flags = frame[7];
         return DecodeStatus::Valid;
     }

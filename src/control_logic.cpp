@@ -32,18 +32,25 @@ namespace ControlLogic
         if (feedbackSign != 1 && feedbackSign != -1)
             return Correction(CorrectionStatus::UnknownFeedback, position, 0);
 
-        const int16_t error = static_cast<int16_t>(targetMm) -
-            static_cast<int16_t>(distanceMm);
-        if (error >= -static_cast<int16_t>(deadbandMm) &&
-            error <= static_cast<int16_t>(deadbandMm))
+        if (countsPerMm <= 0 || minimumStep <= 0 || maximumStep < minimumStep ||
+            minimumPosition > maximumPosition || !withinLimits(position, minimumPosition, maximumPosition))
+            return Correction(CorrectionStatus::AtLimit, position, 0);
+
+        const int32_t error = static_cast<int32_t>(targetMm) - distanceMm;
+        if (error >= -static_cast<int32_t>(deadbandMm) && error <= static_cast<int32_t>(deadbandMm))
             return Correction(CorrectionStatus::Hold, position, error);
 
-        long magnitude = static_cast<long>(error < 0 ? -error : error) * countsPerMm;
-        magnitude = clamp(magnitude, minimumStep, maximumStep);
+        const int32_t absoluteError = error < 0 ? -error : error;
+        const long magnitude = absoluteError > maximumStep / countsPerMm
+            ? maximumStep : clamp(absoluteError * countsPerMm, minimumStep, maximumStep);
         const int8_t distanceDirection = error > 0 ? 1 : -1;
-        const long requested = position +
-            static_cast<long>(distanceDirection * feedbackSign) * magnitude;
-        const long bounded = clamp(requested, minimumPosition, maximumPosition);
+        const bool positive = distanceDirection * feedbackSign > 0;
+        const uint64_t room = positive
+            ? static_cast<uint64_t>(maximumPosition) - static_cast<uint64_t>(position)
+            : static_cast<uint64_t>(position) - static_cast<uint64_t>(minimumPosition);
+        const long bounded = static_cast<uint64_t>(magnitude) >= room
+            ? (positive ? maximumPosition : minimumPosition)
+            : (positive ? position + magnitude : position - magnitude);
         if (bounded == position)
             return Correction(CorrectionStatus::AtLimit, position, error);
         return Correction(CorrectionStatus::Move, bounded, error);
@@ -71,12 +78,10 @@ namespace ControlLogic
         if (!withinLimits(position, provisionalMinimum, provisionalMaximum))
             return TravelSurveyDecision(TravelSurveyStatus::OutsideEnvelope, position);
 
-        const int64_t candidate = static_cast<int64_t>(position) + offset;
-        if (candidate > 0)
-            return TravelSurveyDecision(TravelSurveyStatus::TowardUpperStop, position);
-        if (candidate < provisionalMinimum || candidate > provisionalMaximum)
+        const uint64_t room = static_cast<uint64_t>(position) -
+            static_cast<uint64_t>(provisionalMinimum);
+        if (static_cast<uint64_t>(-offset) > room)
             return TravelSurveyDecision(TravelSurveyStatus::OutsideEnvelope, position);
-        return TravelSurveyDecision(TravelSurveyStatus::Accepted,
-                                    static_cast<long>(candidate));
+        return TravelSurveyDecision(TravelSurveyStatus::Accepted, position + offset);
     }
 }
