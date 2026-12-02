@@ -16,7 +16,7 @@ FAULTS = {
     0x09: "Home candidate changed or zeroing failed", 0x10: "Sensor initialisation failed",
     0x20: "Move stalled", 0x21: "Move timed out", 0x22: "Software travel limit violated",
     0x23: "Motor command expired", 0x24: "Move progressed in the wrong direction",
-    0x25: "Timer 2 cut motor power after the control loop stopped servicing it",
+    0x25: "Timer 2 disabled the PWM output after control-loop servicing stopped",
     0x26: "Communication lease expired", 0x27: "Invalid controller state",
     0x28: "Encoder discontinuity or counter saturation", 0x30: "Fresh distance stream lost",
     0x31: "Tracking needs motion beyond its software limit",
@@ -162,6 +162,8 @@ def run(port, console):
     awaiting_motion = None
     next_tx = time.monotonic() + 2.0  # Nano USB serial commonly resets on open.
     next_ping = next_tx
+    next_transition_poll = next_tx + 1.0
+    last_transition = None
     ping_sequence = None
     try:
         while True:
@@ -170,7 +172,10 @@ def run(port, console):
                     if pending[1] == 18:
                         motion_sequence = value if flags else 0
                         awaiting_motion = None
-                    print(diagnostic(pending[1], value, flags), flush=True)
+                    if pending[1] != 7 or (value, flags) != last_transition:
+                        print(diagnostic(pending[1], value, flags), flush=True)
+                    if pending[1] == 7:
+                        last_transition = value, flags
                     pending = None
                 elif command == 0x80 and reply == ping_sequence:
                     ping_sequence = None
@@ -247,8 +252,12 @@ def run(port, console):
                 pending = sequence, page, now + 0.45
                 sequence = (sequence + 1) % 256
                 next_tx = now + 0.03
-            elif not console and not requests and pending is None:
-                return
+            elif pending is None and not requests:
+                if not console:
+                    return
+                if now >= next_transition_poll:
+                    requests.append(7)
+                    next_transition_poll = now + 0.5
     finally:
         if console:
             port.write(encode(COMMANDS["stop"], sequence))
