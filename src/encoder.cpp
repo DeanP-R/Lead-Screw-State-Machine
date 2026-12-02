@@ -93,6 +93,22 @@ void setEncoderPosition(long position)
     }
 }
 
+bool zeroEncoderIfAt(long expected)
+{
+    bool zeroed = false;
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        const uint8_t pins = (digitalRead(Config::ENCODER_A) << 1) |
+            digitalRead(Config::ENCODER_B);
+        if (!encoderOverflow && encoderPosition == expected && pins == lastEncoded)
+        {
+            encoderPosition = 0;
+            zeroed = true;
+        }
+    }
+    return zeroed;
+}
+
 bool consumeEncoderOverflow()
 {
     bool overflow;

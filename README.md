@@ -10,16 +10,21 @@ Safety defaults deliberately inhibit all automatic motion. Commissioning flags, 
 
 - [Reconstruction evidence and implementation plan](docs/reconstruction.md)
 - [Architecture, state machine, motor, homing and tracking](docs/architecture.md)
-- [Binary serial protocol and fault codes](docs/protocol.md)
+- [Binary serial protocol and diagnostics](docs/protocol.md)
+- [Fault codes and recovery](docs/faults.md)
+- [Pre-change baseline](docs/reliability-baseline.md)
 - [Configuration reference and commissioning procedure](docs/commissioning.md)
-- [Verification results and validation checklist](docs/validation.md)
+- [Engineering audit, verification matrix, and hardware checklist](docs/validation.md)
 
 ## Build and host tests
 
 ```bash
-platformio run -e nanoatmega328
-platformio test -e native
-python3 test/test_protocol_compatibility.py -v
+bash test/verify.sh
+SANITIZERS=1 bash test/verify.sh
 ```
+
+The suite includes native Unity, Python protocol and decoder tests, production C++ simulation and deterministic random testing. To use an installed Unity source directly, set `UNITY_SRC=.pio/libdeps/native/Unity/src`.
+
+Use `python3 val/lifter_diagnostics.py PORT` to inspect diagnostics. The optional `--console` mode supports commands and sends keepalives. A HOME candidate requires independent physical confirmation before referenced motion. Opening the port may reset the Nano.
 
 No upload is part of this work. Do not run an upload target until commissioning has completed and the configuration has been independently reviewed.

@@ -341,12 +341,6 @@ void updateStateMachine(unsigned long now)
     if (consumeEncoderOverflow() && state != LifterState::Fault)
         latchFault(FaultCode::EncoderDiscontinuity);
     updateMotor(now);
-    updateDistanceSensor(now);
-    if (consumeMotorCutoff())
-    {
-        reportControlCutoff();
-        return;
-    }
     const long position = getEncoderPosition();
     if (position != observedPosition)
     {

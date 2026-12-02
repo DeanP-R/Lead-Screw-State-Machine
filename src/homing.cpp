@@ -149,10 +149,8 @@ HomingResult updateHoming(unsigned long now)
 
 bool acceptHomeReference()
 {
-    if (phase != Phase::Candidate || getEncoderPosition() != phaseStartPosition)
-        return false;
-    setEncoderPosition(0);
-    if (getEncoderPosition() != 0)
+    if (phase != Phase::Candidate) return false;
+    if (!zeroEncoderIfAt(phaseStartPosition) || getEncoderPosition() != 0)
     {
         finish(HomingResult::ZeroingFailed);
         return false;

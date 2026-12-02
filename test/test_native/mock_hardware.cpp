@@ -73,5 +73,3 @@ PacketStatus receivePacket(Packet&, uint8_t&) { return PacketStatus::NoPacket; }
 bool consumeEncoderOverflow() { return false; }
 
 unsigned long millis() { return 0; }
-
-bool consumeMotorCutoff() { return false; }

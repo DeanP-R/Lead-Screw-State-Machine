@@ -1,76 +1,52 @@
-# Replacement firmware architecture
+# Nano controller architecture
 
-## Components
+The motor driver owns bridge pins and the Timer 2 control lease. Homing owns its seek/backoff phases. The state machine admits operations, enforces travel and feedback conditions, and owns fault recovery. The command handler adds sequence admission within the serial session. Encoder counts are saturated signed 32-bit values on AVR. The sensor pipeline starts and polls single-shot reads cooperatively.
 
-- `main.cpp`: safe initialisation and packet polling.
-- `protocol` / `comms`: pure frame codec plus resynchronising serial transport.
-- `motor_driver`: H-bridge direction, start boost, PWM transition and command watchdog.
-- `encoder`: quadrature decoding on INT1 and PCINT22.
-- `distance_sensor`: VL6180X sampling, validation, median filter and raw diagnostics.
-- `homing`: cooperative seek, settle, backoff and zero phases.
-- `control_logic`: pure commissioning gates, feedback direction and bounded correction calculation.
-- `state_machine`: command arbitration, travel limits, motion watchdogs, tracking and latched faults.
+## State transitions
 
-## Startup and state machine
+| State | Entry and actions | Motor and sensor conditions | Exit |
+|---|---|---|---|
+| Idle `0` | Successful setup, STOP, completed move, confirmed home, or successful clear. Disable output. Home validity depends on the preceding transition. | Off. Sensor may report invalid. | Eligible HOME → Homing. Eligible move → Moving. Eligible START_TRACKING → Tracking. Initialisation or runtime safety error → Fault. |
+| Homing `1` | Idle and motor direction verified. Invalidate home; start seek. Optional startup HOME additionally requires commissioning and homing verification. | Seek or backoff PWM only during driven phases. Motor off during settling. Sensor range is independent. Seek/backoff progress, direction, displacement and time checks apply along with communication and control leases. | Completed seek/backoff → Home candidate. STOP → Idle without home. Failure → Fault. |
+| Home candidate `6` | Backoff and settling complete. Snapshot position and emit candidate frame. Home stays invalid. | Off. Encoder position must stay stable. Sensor range is independent. Communication lease stays active. | Matching CONFIRM_HOME after independent inspection → Idle with new zero. STOP → Idle without home. Position change, timeout or compare-and-zero failure → Fault. |
+| Moving `2` | Idle with accepted absolute, referenced relative, commissioning jog, or survey command. Freeze target, sequence and start time. | Target direction only. Apply mode envelope and progress and time checks. Sensor range is independent. | Target met or crossed within envelope and time → Idle. STOP → Idle. Reverse travel, encoder errors, limit, stall or timeout → Fault. |
+| Tracking `3` | Idle, commissioning gates open, confirmed home and fresh valid sensor streak. Start holding. | Off during hold, settling, and invalid data. While driving, each correction has its own encoder target and move checks. Require a fresh sample and three consecutive valid samples. | STOP or STOP_TRACKING → Idle. Prolonged invalid/stale measurement, travel limit, divergence, motion failure or communication timeout → Fault. |
+| Fault `5` | Capture diagnostics, disable bridge, discard active operation and invalidate home. | Off. Sensor continues sampling if initialised. | CLEAR_FAULT → Idle after applicable recovery check. STOP remains in Fault. |
+| Reserved `4` | No normal entry. | No permitted output. | Unexpected state → Fault. |
 
-The bridge enable latch is driven low before its pin becomes an output. Encoder, serial and sensor are then initialised, followed by the state machine. A sensor initialisation failure enters latched FAULT with the motor off.
+The optional automatic HOME entry is dormant in the checked-in build. Automatic tracking is rejected at compile time. Tracking always requires a new explicit start after the reference is confirmed.
 
-Protocol-visible states remain compatible with the logger:
+## Command acceptance
 
-| Value | State | Motion |
-|---:|---|---|
-| 0 | IDLE / ready | Off |
-| 1 | HOMING | Bounded seek or backoff |
-| 2 | MOVING | Encoder-target move |
-| 3 | TRACKING | Bounded correction only |
-| 4 | STOPPING | Reserved for compatibility |
-| 5 | FAULT | Off and latched |
+| Command | Idle | Homing | Candidate | Moving | Tracking | Fault |
+|---|---|---|---|---|---|---|
+| HOME | Direction gate | Busy | Busy | Busy | Busy | Invalid state |
+| MOVE_ABSOLUTE | Confirmed home and verified target/envelope | Busy | Busy | Busy | Busy | Invalid state |
+| MOVE_RELATIVE | Verified ordinary move, bounded unhomed jog, or isolated survey as configured | Busy | Busy | Busy | Busy | Invalid state |
+| START_TRACKING | Confirmed home, all gates, fresh sensor | Busy | Busy | Busy | Busy | Invalid state |
+| CONFIRM_HOME | Invalid | Invalid | Matching HOME sequence; position unchanged | Invalid | Invalid | Invalid |
+| STOP_TRACKING | Invalid | Invalid | Invalid | Invalid | Stop → Idle | Invalid |
+| STOP | Disable | Cancel | Discard | Cancel | Cancel | Disable and hold fault |
+| CLEAR_FAULT | Invalid | Invalid | Invalid | Invalid | Invalid | Applicable recovery check |
+| SET_STANDOFF | Valid value | Valid value | Valid value | Valid value | Applies to subsequent corrections | Valid value |
+| PING, GET_STATUS, GET_DIAGNOSTIC, telemetry enable/disable | Allowed | Allowed | Allowed | Allowed | Allowed | Allowed |
 
-With default configuration, successful initialisation enters IDLE and cannot move automatically. When every commissioning gate is deliberately enabled, startup can request non-blocking homing, wait for a valid sensor streak, then enter tracking. STOP cancels pending automatic tracking.
+Valid movement commands additionally pass motion-sequence admission. Unknown commands and out-of-range parameters are rejected. A queued STOP wins over ordinary packets in the same drain. An ordinary request already waiting while an active operation finishes cannot start its replacement on that iteration.
 
-## Motor control
+## Control invariants and time bounds
 
-Every move begins with configurable `MOTOR_START_PWM`. Once meaningful encoder progress is seen, PWM changes to the requested run value. Near a normal target it uses `MOTOR_APPROACH_PWM`. A command-duration watchdog inside the driver disables the H-bridge even if higher-level control fails; state-level stall and move timeouts latch faults.
+- Startup drives D9 low before making it an output. Only admitted operation phases can command nonzero PWM. Fault, idle, and reference-candidate states require disabled output. An invalid internal state latches a fault.
+- Routine commands cannot replace active motion. Move timeouts use subtraction in the AVR unsigned 32-bit clock domain. Timeout decisions win over late target/progress observations. Survey uses its own 500 ms progress and 3 s total bounds. Normal moves use 500 ms and 8 s, with a separate driver command expiry. Homing has independent seek/backoff limits.
+- Only progress in the commanded direction refreshes motion progress. Sustained motion in reverse faults; excursions past an active envelope fault. Counts saturate on overflow and a discontinuity larger than the configured full homing seek faults. A physical maximum count rate, detection of smaller encoder noise, and freedom from missed edges require hardware evidence.
+- Runtime Wire operations check address status, returned byte count, and a 3 ms per-transaction timeout. Single-shot polling returns to the control loop between polls. A 50 ms measurement deadline applies. Sensor loss stops an active tracking correction; a returning stream must rebuild its validity streak. About one second without usable measurements latches SENSOR_TIMEOUT. Startup uses Pololu's configuration routines and checks their final status, the Wire timeout latch and interrupt configuration. The library reports its last transaction status, so intermediate configuration NACKs that escape these checks remain possible.
+- A valid PING renews the 1.5 s communication lease. An accepted motion starts its own lease. Missing keepalive cancels homing, a candidate, a move or tracking and latches Fault. An expired lease wins over a same-iteration PING.
+- Ordinary output is best effort. A complete ten-byte frame is queued only when space is available. A saturated sender drops frames and increments a counter, allowing control and STOP handling to proceed. Diagnostic snapshots remain readable after the fault has been cleared, until another fault or reset.
+- Clearing any fault leaves the motor off and home invalid. Sensor initialisation failure requires successful reinitialisation. SENSOR_TIMEOUT requires a fresh valid streak. Encoder and mechanism faults may require inspection and supervised re-homing because stationary firmware cannot prove a mechanical repair.
 
-The boost is only one mitigation. Belt tension, alignment, supply voltage under load, L298N voltage drop/thermal limits, motor current and gearbox/lead-screw friction require physical checks. An L298N can materially reduce available motor voltage and has no current feedback in this design; a modern appropriately rated MOSFET bridge is a commissioning recommendation, not assumed by the firmware.
+## Timer 2 and reset limits
 
-## Homing
+Timer 2 is reserved for a 1 kHz AVR interrupt. If the foreground loop stops servicing the motor for 150 ticks while drive is armed, the interrupt disconnects OC1A PWM and drives the D9 port latch low. The cutoff remains latched until foreground code observes it and records a fault. This path uses the existing Nano hardware and does not share the main control deadline or Wire calls. It requires a running CPU clock and interrupt delivery. The timer pin mapping and interrupt vector were checked in the Nano build.
 
-Homing is permitted only after motor/encoder direction has been verified. It is cooperative, so the serial parser continues to handle STOP.
+The ATmega328P watchdog reset is deliberately disabled by this application. The selected PlatformIO board definition specifies the legacy ATmegaBOOT image and 57,600-baud upload profile. The installed Arduino package also supports an Optiboot Nano profile. The legacy image has no `wdr` instruction or early watchdog-control register access identifiable in the installed disassembly. Compatibility must be established on the actual unit before relying on watchdog resets, including its response to watchdog reset and its handoff of MCUSR. The application reports only reset flags visible after bootloader entry and reports zero as unavailable.
 
-1. Seek in configured encoder direction.
-2. Reject sustained reverse counts.
-3. Bound seek by both elapsed time and displacement from its start.
-4. Interpret loss of encoder progress as the existing stall-reference mechanism.
-5. Stop and settle.
-6. Back off in the opposite direction by a configured count.
-7. Reject no movement, reverse movement, backoff stall and timeout.
-8. Stop, settle and set the backed-off position to zero.
-
-This retains the existing no-limit-switch mechanism. A hard stop is used only to establish the reference, never as a normal travel endpoint. Adding a limit switch or current sensing would improve fault discrimination.
-
-## Tracking algorithm
-
-The controller intentionally uses explainable step control rather than PID:
-
-1. Sample the VL6180X at 100 ms and reject I/O timeout or any nonzero native range-status code.
-2. Maintain a five-sample median and require three consecutive valid readings.
-3. Stop immediately on an invalid sample; latch SENSOR_TIMEOUT if valid data does not return within one second.
-4. Compute `target - filtered_distance`. Hold inside the deadband.
-5. Convert error to encoder counts using the physically commissioned feedback sign.
-6. Clamp each correction between configured minimum/maximum step sizes and mechanical limits.
-7. Move using encoder feedback, stall/timeout checks and approach PWM.
-8. Allow a settle interval, then evaluate the next new sensor sample.
-9. Latch TRACKING_DIVERGING after the configured number of non-improving corrections.
-
-Unknown feedback direction, unverified limits, lack of home or invalid sensor data prevents tracking from starting.
-
-## Supervised travel survey
-
-Travel survey is a separate commissioning-only relative-move path. It requires an existing valid home, verified motor direction and verified homing, while final travel limits and completed commissioning must still be false. Automatic homing and tracking must be disabled.
-
-Each command must be a small negative move away from backed-off home zero. Positive moves are rejected, targets are restricted to a configurable provisional envelope, and the measured encoder position is checked throughout motion. Survey moves use the normal encoder progress detector with survey-specific stall and timeout values. STOP follows the same immediate cancellation path as other motion. Enabling final verified limits removes the survey path; it cannot widen or bypass the normal envelope.
-
-## Recovery behavior
-
-Critical faults disable the motor and latch FAULT. STOP always disables motion but does not clear a critical fault. CLEAR_FAULT is accepted only in FAULT; a sensor-initialisation fault must successfully reinitialise the sensor. Recovery invalidates home, so normal movement/tracking requires re-homing. Automatic startup does not restart after a runtime fault.
+During reset the MCU may release D9. Its firmware latch, Timer 2 and watchdog cannot guarantee how the bridge then behaves. Verify the installed enable circuit, bootloader, reset and brown-out waveform, STOP latency, and drive behavior if interrupts cease. Firmware also cannot distinguish a physical end stop from an intermediate obstruction based only on encoder stall.

@@ -4,6 +4,7 @@ void readEncoder();
 void initialiseEncoder();
 
 bool consumeEncoderOverflow();
+bool zeroEncoderIfAt(long expected);
 
 
 // AVR ISRs and the host overflow scenario share the same saturating operation.

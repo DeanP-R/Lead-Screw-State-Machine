@@ -58,9 +58,11 @@ void loop()
 
     if (consumeMotorCutoff()) reportControlCutoff();
     checkCommunication(millis());
-    updateStateMachine(millis());
+    updateDistanceSensor(millis());
     if (consumeMotorCutoff()) reportControlCutoff();
-    checkCommunication(millis());
+    const unsigned long now = millis();
+    checkCommunication(now);
+    updateStateMachine(now);
     if (pending)
     {
         const bool movementRequest = ordinary.command >= static_cast<uint8_t>(Command::Home) &&

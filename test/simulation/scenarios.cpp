@@ -66,6 +66,12 @@ size_t SerialPort::write(const uint8_t* bytes, size_t size)
 void initialiseEncoder() { position = 0; }
 long getEncoderPosition() { return position; }
 void setEncoderPosition(long value) { position = value; }
+bool zeroEncoderIfAt(long expected)
+{
+    if (encoderOverflow || position != expected) return false;
+    position = 0;
+    return true;
+}
 
 static void tick(uint32_t time) { now = time; loop(); }
 static void stationaryHome()
@@ -214,8 +220,13 @@ static void printEvents()
 
 static void fuzz()
 {
-    for (seed = 1; seed <= 20; ++seed)
+    const char* requestedSeed = std::getenv("SIM_SEED");
+    const uint32_t first = requestedSeed ? std::strtoul(requestedSeed, nullptr, 10) : 1;
+    assert(first > 0 && first < UINT32_MAX);
+    const uint32_t count = requestedSeed ? 1 : 20;
+    for (uint32_t index = 0; index < count; ++index)
     {
+        seed = first + index;
         uint32_t random = seed;
         busStall = badRange = false;
         now = UINT32_MAX - 500;
@@ -308,6 +319,45 @@ int main(int argc, char** argv)
         assert(!clearFault());
         initFailure = false;
         assert(clearFault() && pwm == 0 && !isHomed());
+    } else if (!std::strcmp(test, "jog")) {
+        queue(Command::MoveRelative, 250, INT32_MIN);
+        tick(1);
+        assert(readResponse().flags == static_cast<uint8_t>(NackReason::OutOfRange));
+        assert(!pwm && !isHomed());
+        queue(Command::MoveRelative, 255, 95);
+        tick(2);
+        assert(readResponse().command == static_cast<uint8_t>(Response::Ack) && pwm > 0);
+        queue(Command::Stop, 100);
+        tick(3);
+        assert(readResponse().command == static_cast<uint8_t>(Response::Ack) && !pwm);
+        queue(Command::MoveRelative, 0, 95);
+        tick(4);
+        assert(readResponse().command == static_cast<uint8_t>(Response::Ack) && pwm > 0);
+        for (uint32_t offset = 400; offset < Config::COMMUNICATION_TIMEOUT_MS; offset += 400)
+        {
+            setEncoderPosition(static_cast<int32_t>(offset / 80));
+            tick(4 + offset);
+            assert(pwm > 0 && !isHomed());
+        }
+        tick(4 + Config::COMMUNICATION_TIMEOUT_MS);
+        expectFault(FaultCode::CommunicationTimeout);
+    } else if (!std::strcmp(test, "stale")) {
+        startTrackedMove();
+        const auto lastValid = now;
+        // Drive the state update while omitting the sensor task.
+        for (uint32_t elapsed = 300; elapsed < Config::SENSOR_TIMEOUT_MS; elapsed += 300)
+        {
+            setEncoderPosition(-static_cast<int32_t>(elapsed / 60));
+            now = lastValid + elapsed;
+            updateStateMachine(now);
+            assert(pwm > 0 && isHomed());
+        }
+        now = lastValid + Config::SENSOR_TIMEOUT_MS - 1;
+        updateStateMachine(now);
+        assert(pwm > 0);
+        now = lastValid + Config::SENSOR_TIMEOUT_MS;
+        updateStateMachine(now);
+        expectFault(FaultCode::SensorTimeout);
     } else if (!std::strcmp(test, "tracking-invalid-start")) {
         badRange = true;
         reference();
