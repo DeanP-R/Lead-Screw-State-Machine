@@ -10,6 +10,24 @@ namespace
     uint8_t resetCause = 0;
     uint8_t lastMotionSequence = 0;
     bool motionSequenceSeen = false;
+    Packet lastRequest;
+    uint8_t lastRejection = 0;
+    bool requestSeen = false;
+
+    bool recordsRequest(const Packet& packet)
+    {
+        const auto command = static_cast<Command>(packet.command);
+        return command != Command::Ping && command != Command::GetDiagnostic &&
+            command != Command::GetStatus;
+    }
+
+    void recordRequest(const Packet& packet, uint8_t rejection = 0)
+    {
+        if (!recordsRequest(packet)) return;
+        lastRequest = packet;
+        lastRejection = rejection;
+        requestSeen = true;
+    }
 
     bool isNewMotionSequence(uint8_t sequence)
     {
@@ -39,10 +57,10 @@ namespace
         }
     }
 
-    void acknowledgeResult(uint8_t sequence, RequestResult result)
+    void acknowledgeResult(const Packet& packet, RequestResult result)
     {
-        if (result == RequestResult::Accepted) sendAck(sequence);
-        else sendNack(sequence, nackFor(result));
+        if (result == RequestResult::Accepted) sendAck(packet.sequence);
+        else rejectCommand(packet, nackFor(result));
     }
 }
 
@@ -51,18 +69,27 @@ void initialiseCommandHandler(uint8_t resetFlags)
     resetCause = resetFlags;
     motionSequenceSeen = false;
     lastMotionSequence = 0;
+    lastRequest = Packet{};
+    lastRejection = 0;
+    requestSeen = false;
+}
+
+void rejectCommand(const Packet& packet, NackReason reason)
+{
+    recordRequest(packet, static_cast<uint8_t>(reason));
+    sendNack(packet.sequence, reason);
 }
 
 void handlePacket(const Packet& packet)
 {
-    const Command command =
-        static_cast<Command>(packet.command);
+    const Command command = static_cast<Command>(packet.command);
+    recordRequest(packet);
 
     const bool startsMotion = command == Command::Home || command == Command::MoveAbsolute ||
         command == Command::MoveRelative || command == Command::StartTracking;
     if (startsMotion && !isNewMotionSequence(packet.sequence))
     {
-        sendNack(packet.sequence, NackReason::Duplicate);
+        rejectCommand(packet, NackReason::Duplicate);
         return;
     }
 
@@ -74,7 +101,7 @@ void handlePacket(const Packet& packet)
             uint8_t flags = 0;
             if (packet.value == 0)
             {
-                value = 0x020000; // Firmware/protocol 2.0.0, packed as major/minor/patch.
+                value = 0x020100; // Firmware/protocol 2.1.0, packed as major/minor/patch.
                 flags = resetCause;
             }
             else if (packet.value == 18)
@@ -82,12 +109,22 @@ void handlePacket(const Packet& packet)
                 value = lastMotionSequence;
                 flags = motionSequenceSeen ? 1 : 0;
             }
+            else if (packet.value == 19)
+            {
+                value = lastRequest.value;
+                flags = lastRequest.command;
+            }
+            else if (packet.value == 20)
+            {
+                value = lastRequest.sequence;
+                flags = requestSeen ? lastRejection : 0xFF;
+            }
             else if (packet.value >= 15 && packet.value <= 17)
                 value = getCommsCounter(static_cast<uint8_t>(packet.value - 15));
             else if (packet.value < 1 || packet.value > 14 ||
                      !readDiagnostic(static_cast<uint8_t>(packet.value), millis(), value, flags))
             {
-                sendNack(packet.sequence, NackReason::OutOfRange);
+                rejectCommand(packet, NackReason::OutOfRange);
                 break;
             }
             sendPacket(Response::Diagnostic, packet.sequence, value, flags);
@@ -102,13 +139,13 @@ void handlePacket(const Packet& packet)
 
         case Command::ConfirmHome:
         {
-            acknowledgeResult(packet.sequence, confirmHome(packet.sequence, millis()));
+            acknowledgeResult(packet, confirmHome(packet.sequence, millis()));
             break;
         }
 
         case Command::Home:
         {
-            acknowledgeResult(packet.sequence,
+            acknowledgeResult(packet,
                 recordMotion(packet, requestHoming(packet.sequence, millis())));
 
             break;
@@ -116,7 +153,7 @@ void handlePacket(const Packet& packet)
 
         case Command::MoveAbsolute:
         {
-            acknowledgeResult(packet.sequence, recordMotion(packet,
+            acknowledgeResult(packet, recordMotion(packet,
                 requestMoveAbsolute(packet.sequence, packet.value, millis())));
 
             break;
@@ -124,7 +161,7 @@ void handlePacket(const Packet& packet)
 
         case Command::MoveRelative:
         {
-            acknowledgeResult(packet.sequence, recordMotion(packet,
+            acknowledgeResult(packet, recordMotion(packet,
                 requestMoveRelative(packet.sequence, packet.value, millis())));
 
             break;
@@ -132,15 +169,15 @@ void handlePacket(const Packet& packet)
 
         case Command::StartTracking:
         {
-            acknowledgeResult(packet.sequence, requestStartTracking(
-                packet.sequence, millis()));
+            acknowledgeResult(packet, recordMotion(packet,
+                requestStartTracking(packet.sequence, millis())));
 
             break;
         }
 
         case Command::StopTracking:
         {
-            acknowledgeResult(packet.sequence, requestStopTracking());
+            acknowledgeResult(packet, requestStopTracking());
 
             break;
         }
@@ -163,7 +200,7 @@ void handlePacket(const Packet& packet)
         case Command::ClearFault:
         {
             if (clearFault()) sendAck(packet.sequence);
-            else sendNack(packet.sequence, NackReason::InvalidState);
+            else rejectCommand(packet, NackReason::InvalidState);
             break;
         }
 
@@ -172,7 +209,7 @@ void handlePacket(const Packet& packet)
             if (packet.value > 0 && packet.value <= 2000 &&
                 setTrackingStandoff(static_cast<uint16_t>(packet.value)))
                 sendAck(packet.sequence);
-            else sendNack(packet.sequence, NackReason::OutOfRange);
+            else rejectCommand(packet, NackReason::OutOfRange);
             break;
         }
 
@@ -192,10 +229,7 @@ void handlePacket(const Packet& packet)
 
         default:
         {
-            sendNack(
-                packet.sequence,
-                NackReason::UnknownCommand
-            );
+            rejectCommand(packet, NackReason::UnknownCommand);
 
             break;
         }

@@ -1,5 +1,7 @@
 # Engineering audit and verification
 
+This report records the reliability baseline through `11d02ea`. The subsequent functional suite, AVR review and new build results are in [functional-verification.md](functional-verification.md).
+
 The Nano remains the production target. No device was connected or flashed. Checked-in commissioning gates remain off. Mechanical counts, direction placeholders, PWM settings and standoff settings retain their baseline values. Protocol 2 adds an explicit home-confirmation step, motion sequence ordering and a communication lease. Its diagnostic frames use the existing UART and CRC framing.
 
 ## Previous audit findings

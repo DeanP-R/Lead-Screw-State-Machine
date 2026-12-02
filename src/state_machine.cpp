@@ -93,7 +93,7 @@ namespace
         }
     }
 
-    void latchFault(FaultCode code)
+    void latchFault(FaultCode code, MotorDirection direction, uint8_t pwm)
     {
         if (state == LifterState::Fault)
         {
@@ -110,8 +110,8 @@ namespace
         snapshot.state = static_cast<uint8_t>(state);
         snapshot.command = operationCommand;
         snapshot.sequence = operationSequence;
-        snapshot.output = static_cast<uint8_t>(getMotorDirection());
-        snapshot.pwm = getAppliedPwm();
+        snapshot.output = static_cast<uint8_t>(direction);
+        snapshot.pwm = pwm;
         snapshot.flags = healthFlags(now);
         if (faultOccurrences != UINT16_MAX) ++faultOccurrences;
         stopMotor();
@@ -122,6 +122,11 @@ namespace
         invalidateHome();
         sendPacket(Response::Fault, operationSequence, getEncoderPosition(),
                    static_cast<uint8_t>(code));
+    }
+
+    void latchFault(FaultCode code)
+    {
+        latchFault(code, getMotorDirection(), getAppliedPwm());
     }
 
     bool prerequisitesExceptSensor()
@@ -141,6 +146,8 @@ namespace
         operationStart = now;
         lastProgressTime = now;
         lastProgressPosition = getEncoderPosition();
+        observedPosition = lastProgressPosition;
+        recentDisplacement = 0;
         trackingMove = fromTracking;
         motionMode = mode;
         const MotorDirection direction = target > lastProgressPosition
@@ -359,6 +366,8 @@ void updateStateMachine(unsigned long now)
         latchFault(FaultCode::InvalidState);
     if (state == LifterState::Homing)
     {
+        const MotorDirection direction = getMotorDirection();
+        const uint8_t pwm = getAppliedPwm();
         const HomingResult result = updateHoming(now);
         if (result == HomingResult::ReferenceCandidate)
         {
@@ -366,7 +375,7 @@ void updateStateMachine(unsigned long now)
             sendPacket(Response::HomeCandidate, operationSequence, getEncoderPosition());
         }
         else if (result != HomingResult::InProgress)
-            latchFault(homingFault(result));
+            latchFault(homingFault(result), direction, pwm);
     }
     else if (state == LifterState::Moving)
     {
@@ -416,6 +425,8 @@ RequestResult requestHoming(uint8_t sequence, unsigned long now)
     operationStart = now;
     moveTarget = 0; // Homing is phase-driven and has no absolute target.
     if (!startHoming(now)) return RequestResult::InvalidState;
+    observedPosition = getEncoderPosition();
+    recentDisplacement = 0;
     enterState(LifterState::Homing);
     renewCommunication(now);
     return RequestResult::Accepted;

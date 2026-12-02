@@ -53,7 +53,7 @@ void loop()
             pending = true;
         }
         else
-            sendNack(packet.sequence, NackReason::Busy);
+            rejectCommand(packet, NackReason::Busy);
     }
 
     if (consumeMotorCutoff()) reportControlCutoff();
@@ -69,7 +69,7 @@ void loop()
             ordinary.command <= static_cast<uint8_t>(Command::StartTracking);
         if (stopped || (movementRequest && initialState != LifterState::Idle &&
                         getLifterState() == LifterState::Idle))
-            sendNack(ordinary.sequence, NackReason::Busy);
+            rejectCommand(ordinary, NackReason::Busy);
         else
             handlePacket(ordinary);
     }

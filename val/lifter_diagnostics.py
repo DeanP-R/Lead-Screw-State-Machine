@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Decode and inspect the lifter's binary UART protocol."""
 import argparse
+from collections import deque
+from contextlib import nullcontext
+import os
 import queue
 import struct
 import threading
 import time
+import sys
 
 STATES = ("Idle", "Homing", "Moving", "Tracking", "Reserved", "Fault", "Home candidate")
 FAULTS = {
@@ -30,14 +34,15 @@ NACKS = {
 }
 COMMANDS = {
     "home": 1, "absolute": 2, "relative": 3, "track": 4, "hold": 5,
-    "stop": 6, "status": 7, "clear": 8, "standoff": 9, "ping": 16, "confirm": 17,
+    "stop": 6, "status": 7, "clear": 8, "standoff": 9,
+    "telemetry-on": 10, "telemetry-off": 11, "ping": 16, "confirm": 17,
 }
 PAGES = (
     "Firmware version", "Encoder", "Recent displacement", "Target", "Sample age",
     "Operation elapsed", "Motor PWM", "State transitions", "Fault occurrences",
     "Fault encoder", "Fault displacement", "Fault target", "Fault elapsed",
     "Fault sample age", "Fault PWM", "CRC failures", "Malformed frames", "Dropped TX frames",
-    "Last accepted motion sequence",
+    "Last accepted motion sequence", "Last command value", "Last command result",
 )
 SNAPSHOT_PAGES = range(9, 15)
 
@@ -105,7 +110,13 @@ def diagnostic(page, value, flags):
     note = ""
     if page == 18 and not flags:
         return f"{PAGES[page]}: none"
-    if page in (1, 13):
+    if page == 19:
+        note = command_name(flags)
+    elif page == 20:
+        if flags == 0xFF:
+            return "Last command result: none"
+        note = "accepted" if not flags else NACKS.get(flags, "unknown rejection")
+    elif page in (1, 13):
         note = flags_text(flags)
     elif page in (2, 10):
         note = state_name(flags)
@@ -142,143 +153,245 @@ def describe(command, sequence, value, flags):
 
 
 def console_reader(inbox):
+    pending = bytearray()
     try:
-        while True:
-            inbox.put(input())
-    except (EOFError, KeyboardInterrupt):
-        inbox.put("quit")
+        while data := os.read(sys.stdin.fileno(), 256):
+            pending.extend(data)
+            while b"\n" in pending:
+                line, _, remainder = pending.partition(b"\n")
+                pending = bytearray(remainder)
+                text = line.decode(errors="replace").strip()
+                inbox.put(text)
+                if text == "quit":
+                    return
+    except (OSError, KeyboardInterrupt):
+        pass
+    if pending:
+        inbox.put(pending.decode(errors="replace").strip())
+    inbox.put("quit")
 
 
-def run(port, console):
-    parser = Parser()
-    inbox = queue.Queue()
-    if console:
-        print("Console commands: " + ", ".join(COMMANDS) + ", diagnostics, quit")
-        threading.Thread(target=console_reader, args=(inbox,), daemon=True).start()
-    requests = [18] + list(range(18))
-    pending = None
-    sequence = 0
-    motion_sequence = None
-    awaiting_motion = None
-    next_tx = time.monotonic() + 2.0  # Nano USB serial commonly resets on open.
-    next_ping = next_tx
-    next_transition_poll = next_tx + 1.0
-    last_transition = None
-    ping_sequence = None
-    try:
-        while True:
-            for command, reply, value, flags in parser.feed(port.read(64)):
-                if command == 0x8A and pending and reply == pending[0]:
-                    if pending[1] == 18:
-                        motion_sequence = value if flags else 0
-                        awaiting_motion = None
-                    if pending[1] != 7 or (value, flags) != last_transition:
-                        print(diagnostic(pending[1], value, flags), flush=True)
-                    if pending[1] == 7:
-                        last_transition = value, flags
-                    pending = None
-                elif command == 0x80 and reply == ping_sequence:
-                    ping_sequence = None
-                else:
-                    if awaiting_motion and reply == awaiting_motion[0] and command in (0x80, 0x81):
-                        if command == 0x80:
-                            motion_sequence = reply
-                        awaiting_motion = None
-                    line = describe(command, reply, value, flags)
-                    if line:
-                        print(line, flush=True)
-                    if command == 0x85:
-                        requests = list(SNAPSHOT_PAGES)
-            now = time.monotonic()
-            if pending and now >= pending[2]:
-                print(f"No reply for diagnostic page {pending[1]}", flush=True)
-                pending = None
-            if awaiting_motion and now >= awaiting_motion[1]:
-                print("Motion reply missing. Querying the controller sequence.", flush=True)
-                awaiting_motion = None
-                motion_sequence = None
-                requests.insert(0, 18)
-            if now < next_tx:
+def recovery(code):
+    if code == 0x10:
+        return "Restore the sensor or I²C bus, then clear the fault."
+    if code == 0x30:
+        return "Restore a fresh distance stream, then clear the fault and re-home."
+    if code == 0x26:
+        return "Restore communication, clear the fault and start a new operation."
+    if 1 <= code <= 9:
+        return "Inspect the homing path and reference before clearing and trying again."
+    return "Inspect the fault snapshot and mechanism before clearing and re-homing."
+
+
+class Rejected(ValueError):
+    pass
+
+
+class Session:
+    """Single UART owner. Polling, requests, and asynchronous events share one parser."""
+    def __init__(self, port, emit=print, keepalive=False):
+        self.port = port
+        self.emit = emit
+        self.keepalive = keepalive
+        self.parser = Parser()
+        self.events = deque(maxlen=64)
+        self.sequence = 0
+        self.heartbeat = None
+        self.next_ping = time.monotonic()
+        self.fault_pending = False
+        self.page_count = 19
+
+    def next_sequence(self):
+        self.sequence = (self.sequence + 1) % 256
+        return self.sequence
+
+    def send(self, command, sequence, value=0):
+        self.port.write(encode(command, sequence, value))
+
+    def poll(self, reserved=None):
+        now = time.monotonic()
+        if self.keepalive and now >= self.next_ping:
+            # Send the heartbeat after a request frame has had time to be drained.
+            self.heartbeat = 255 if reserved != 255 else 254
+            self.send(16, self.heartbeat)
+            self.next_ping = now + 0.30
+        for frame in self.parser.feed(self.port.read(64)):
+            command, sequence, value, flags = frame
+            if command in (0x80, 0x81) and sequence == self.heartbeat and sequence != reserved:
                 continue
+            if command in (0x83, 0x84, 0x85, 0x89):
+                self.events.append(frame)
+                self.emit(describe(*frame))
+            if command == 0x85:
+                self.emit(recovery(flags))
+                self.fault_pending = True
+            yield frame
+
+    def exchange(self, command, value=0, sequence=None, timeout=1.0, announce=True):
+        sequence = self.next_sequence() if sequence is None else sequence
+        # Drain recognized events and service an overdue heartbeat before sending the request.
+        list(self.poll())
+        self.send(command, sequence, value)
+        if announce:
+            self.emit(f"Sent {command_name(command)} [{sequence}], value {value}")
+        self.next_ping = max(self.next_ping, time.monotonic() + 0.045)
+        expected = {7: 0x82, 18: 0x8A}.get(command, 0x80)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for frame in list(self.poll(sequence)):
+                code, reply, returned, flags = frame
+                if reply != sequence:
+                    continue
+                if code == 0x81:
+                    message = describe(*frame)
+                    self.emit(message)
+                    raise Rejected(message)
+                if code == expected:
+                    if announce:
+                        self.emit(describe(*frame))
+                    return frame
+        raise TimeoutError(f"No reply to {command_name(command)} [{sequence}]")
+
+    def query(self, page):
+        return self.exchange(18, page, announce=False)[2:]
+
+    def handshake(self):
+        control_owner = self.keepalive
+        self.keepalive = False
+        value, flags = self.query(0)
+        if value >> 16 != 2:
+            raise ValueError(f"Expected Protocol 2, received firmware version {value >> 16}")
+        self.page_count = len(PAGES) if value >= 0x020100 else 19
+        self.emit(diagnostic(0, value, flags))
+        if control_owner:
+            _, _, _, state = self.exchange(COMMANDS["status"], announce=False)
+            if state in (1, 2, 3, 6):
+                self.emit("Stopping the previous operation before taking control.")
+                self.command("stop")
+        self.keepalive = control_owner
+
+    def command(self, name, value=0):
+        command = COMMANDS[name]
+        if command <= 4:
+            previous, seen = self.query(18)
+            sequence = ((previous if seen else 0) + 1) % 256
+            self.events.clear()
+        elif name == "confirm":
+            if not 0 <= value <= 255:
+                raise ValueError("Confirmation requires the HOME sequence")
+            sequence, value = value, 0
+        else:
+            sequence = self.next_sequence()
+        self.exchange(command, value, sequence)
+        return sequence
+
+    def terminal(self, sequence, expected, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for frame in self.events:
+                if frame[1] == sequence and frame[0] in (expected, 0x85):
+                    self.events.remove(frame)
+                    if frame[0] == 0x85:
+                        raise Rejected(fault_name(frame[3]))
+                    return frame
+            list(self.poll())
+        raise TimeoutError("No completion event")
+
+    def diagnostics(self, pages):
+        for page in pages:
+            self.emit(diagnostic(page, *self.query(page)))
+        self.fault_pending = False
+
+
+def run(port, console, emit=print, boot_delay=2.0):
+    time.sleep(boot_delay)
+    session = Session(port, emit, keepalive=console)
+    session.handshake()
+    session.diagnostics(range(1, session.page_count))
+    if not console:
+        return
+    inbox = queue.Queue()
+    emit("Console commands: " + ", ".join(COMMANDS) + ", diagnostics, quit")
+    threading.Thread(target=console_reader, args=(inbox,), daemon=True).start()
+    next_transition = time.monotonic()
+    last_transition = None
+    try:
+        while True:
+            list(session.poll())
             try:
                 line = inbox.get_nowait()
             except queue.Empty:
                 line = ""
             if line == "quit":
                 return
-            if line == "diagnostics":
-                requests = [18] + list(range(18))
-            elif line:
-                try:
+            try:
+                if line == "diagnostics":
+                    session.diagnostics(range(session.page_count))
+                elif line:
                     name, *args = line.split()
-                    command = COMMANDS[name]
-                    expected = name in ("absolute", "relative", "standoff", "confirm")
-                    if len(args) != int(expected):
-                        raise ValueError
-                    value = int(args[0]) if expected else 0
-                    if name == "confirm" and not 0 <= value <= 255:
-                        raise ValueError
-                    command_sequence = sequence
-                    if command <= 4:
-                        if motion_sequence is None or awaiting_motion:
-                            print("Wait for the outstanding motion or sequence reply.", flush=True)
-                            continue
-                        command_sequence = (motion_sequence + 1) % 256
-                        awaiting_motion = command_sequence, now + 0.6
-                    elif sequence == (motion_sequence or 0) or (
-                            awaiting_motion and sequence == awaiting_motion[0]):
-                        sequence = (sequence + 1) % 256
-                        command_sequence = sequence
-                    if name == "confirm":
-                        command_sequence, value = value, 0
-                    port.write(encode(command, command_sequence, value))
-                    sequence = (sequence + 1) % 256
-                    next_tx = now + 0.03
-                    continue
-                except (KeyError, ValueError, struct.error):
-                    print("Invalid command or argument.", flush=True)
-            if awaiting_motion and sequence == awaiting_motion[0]:
-                sequence = (sequence + 1) % 256
-            if console and now >= next_ping:
-                # Control and diagnostic sequences are separate from the motion sequence.
-                ping_sequence = sequence
-                port.write(encode(COMMANDS["ping"], sequence))
-                sequence = (sequence + 1) % 256
-                next_ping = now + 0.4
-                next_tx = now + 0.03
-            elif requests and pending is None:
-                page = requests.pop(0)
-                port.write(encode(0x12, sequence, page))
-                pending = sequence, page, now + 0.45
-                sequence = (sequence + 1) % 256
-                next_tx = now + 0.03
-            elif pending is None and not requests:
-                if not console:
-                    return
-                if now >= next_transition_poll:
-                    requests.append(7)
-                    next_transition_poll = now + 0.5
+                    needs_value = name in ("absolute", "relative", "standoff", "confirm")
+                    if name not in COMMANDS or len(args) != int(needs_value):
+                        raise ValueError("Invalid command or argument")
+                    session.command(name, int(args[0]) if needs_value else 0)
+                elif session.fault_pending:
+                    session.diagnostics(SNAPSHOT_PAGES)
+                elif time.monotonic() >= next_transition:
+                    state = session.query(7)
+                    if state != last_transition:
+                        emit(diagnostic(7, *state))
+                        last_transition = state
+                    next_transition = time.monotonic() + 0.5
+            except Rejected:
+                pass
+            except (ValueError, TimeoutError, struct.error) as error:
+                emit(str(error))
     finally:
-        if console:
-            port.write(encode(COMMANDS["stop"], sequence))
+        session.send(COMMANDS["stop"], session.next_sequence())
+
+
+def follow(path):
+    with open(path, encoding="utf-8") as stream:
+        while True:
+            line = stream.readline()
+            if line:
+                print(line, end="", flush=True)
+            else:
+                time.sleep(0.1)
 
 
 def main():
     arguments = argparse.ArgumentParser(description=__doc__)
-    arguments.add_argument("port")
-    arguments.add_argument("--console", action="store_true",
-                           help="Enable interactive commands and send a keepalive")
+    arguments.add_argument("port", nargs="?")
+    arguments.add_argument("--console", action="store_true")
+    arguments.add_argument("--events", help="Append decoded events for read-only observers")
+    arguments.add_argument("--follow", help="Observe another client's events without opening the UART")
+    arguments.add_argument("--boot-delay", type=float, default=2.0)
     args = arguments.parse_args()
+    if args.follow:
+        try:
+            follow(args.follow)
+        except KeyboardInterrupt:
+            pass
+        return
+    if not args.port:
+        arguments.error("provide a serial port or --follow")
     try:
         import serial
     except ImportError:
         arguments.error("pyserial is required to open the UART")
     try:
-        with serial.Serial(args.port, 115200, timeout=0.03, write_timeout=0.2) as port:
-            run(port, args.console)
+        log = open(args.events, "a", encoding="utf-8") if args.events else nullcontext()
+        with log as stream, serial.Serial(args.port, 115200, timeout=0.02,
+                                         write_timeout=0.2, exclusive=True) as port:
+            def emit(line):
+                print(line, flush=True)
+                if stream:
+                    print(line, file=stream, flush=True)
+
+            run(port, args.console, emit, args.boot_delay)
     except KeyboardInterrupt:
         pass
-    except serial.SerialException as error:
+    except (serial.SerialException, OSError, ValueError, TimeoutError) as error:
         arguments.exit(1, f"Serial error: {error}\n")
 
 

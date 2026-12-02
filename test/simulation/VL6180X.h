@@ -11,4 +11,12 @@ struct VL6180X {
     uint8_t getScaling() { return 1; }
     void init() { last_status = 0; }
     void configureDefault();
+#ifdef BASELINE_FIRMWARE
+    void setTimeout(uint16_t) {}
+    uint8_t getAddress() { return 0x29; }
+    uint8_t readReg(uint16_t);
+    uint16_t readRangeSingleMillimeters();
+    bool timeoutOccurred();
+    uint8_t readRangeStatus();
+#endif
 };

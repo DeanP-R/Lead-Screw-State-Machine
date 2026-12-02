@@ -1,4 +1,4 @@
-# Binary serial protocol 2.0.0
+# Binary serial protocol 2.1.0
 
 ## Frame
 
@@ -31,7 +31,7 @@ All commands and responses use 10 bytes at 115,200 baud:
 | `0B` | DISABLE_TELEMETRY | ignored |
 | `10` | PING | ignored; renews the communication lease |
 | `11` | CONFIRM_HOME | ignored; use the current HOME sequence after independent physical verification |
-| `12` | GET_DIAGNOSTIC | page ID, 0–18 |
+| `12` | GET_DIAGNOSTIC | page ID, 0–20 |
 
 ## Responses and telemetry
 
@@ -59,7 +59,7 @@ NACK reasons `01`–`06` retain their old meanings: bad CRC, unknown command, in
 
 Framing, CRC, old IDs and telemetry fields are retained. Firmware 2 requires protocol-aware motion clients. A HOME operation emits HOME_CANDIDATE after backoff. A successful CONFIRM_HOME emits HOME_COMPLETE. Immediate completion of an already-satisfied move and successful home confirmation may emit completion before ACK. Clients should match IDs and sequence bytes without assuming order between synchronous completion and ACK.
 
-Send PING at least every 1.5 seconds while motion or a candidate remains active. A 400 ms cadence leaves scheduling margin. Status, diagnostic and telemetry traffic do not refresh the lease. A fault cannot be cleared by PING. STOP has no ordering restriction and takes effect even when its ACK cannot be queued. During a burst, STOP takes precedence and the firmware can reject additional queued commands as Busy. Send one ordinary request at a time, and handle missing responses via status/diagnostic queries. Do not retry a motion by assigning a different sequence until its outcome is known.
+Send PING at least every 1.5 seconds while motion or a candidate remains active. A 400 ms cadence leaves scheduling margin. Status, diagnostic and telemetry traffic do not refresh the lease. A fault cannot be cleared by PING. A newly connected motion-capable client queries status and sends STOP for an outstanding operation before starting its own keepalive. STOP has no ordering restriction and takes effect even when its ACK cannot be queued. During a burst, STOP takes precedence and the firmware can reject additional queued commands as Busy. Send one ordinary request at a time, and handle missing responses via status/diagnostic queries. Do not retry a motion by assigning a different sequence until its outcome is known.
 
 HOME, MOVE_ABSOLUTE, MOVE_RELATIVE and START_TRACKING have their own sequence stream. Any first sequence after reset is admissible. Subsequent accepted starts must advance by 1–127 modulo 256. Rejected requests leave the window unchanged. Same-sequence and backward requests get `09`. Other commands correlate responses only. CONFIRM_HOME names the candidate's HOME sequence. Query page 18 after reconnect if the Nano did not reset. This scheme does not authenticate bytes or distinguish frames replayed after a whole sequence rotation or reset.
 
@@ -71,7 +71,7 @@ Request a page with GET_DIAGNOSTIC. A DIAGNOSTIC response echoes the request seq
 
 | Page | Value | Flags |
 |---:|---|---|
-| 0 | Firmware version bytes, currently `0x020000` | Raw MCUSR bits visible after bootloader; zero unavailable |
+| 0 | Firmware version bytes, currently `0x020100` | Raw MCUSR bits visible after bootloader; zero unavailable |
 | 1 | Encoder counts | Health bits |
 | 2 | Last observed nonzero encoder displacement | Current state |
 | 3 | Last operation target; for HOME the placeholder is zero | Active or last operation command |
@@ -90,6 +90,10 @@ Request a page with GET_DIAGNOSTIC. A DIAGNOSTIC response echoes the request seq
 | 16 | Malformed and expired partial frames | 0 |
 | 17 | TX frames dropped for buffer space | 0 |
 | 18 | Last accepted motion sequence | 1 if known after this reset, else 0 |
+| 19 | Last actionable command value | Command ID |
+| 20 | Last actionable command sequence | 0 accepted, NACK reason rejected, or `FF` if no command recorded |
+
+Pages 19–20 are available from firmware 2.1.0. GET_STATUS, PING and diagnostic polls do not replace the last actionable command. Admission is recorded even if the reply is dropped for lack of buffer space. The optional `--events` file is written by the UART owner, and `--follow` reads it without touching the serial device.
 
 Health bits are bit 0 confirmed home, bit 1 latest raw range valid, bit 2 fresh usable distance, and bit 3 communication lease stale. Fault pages describe a single latest snapshot. Check page 9 and the occurrence counter if correlating a multi-page read with new faults.
 

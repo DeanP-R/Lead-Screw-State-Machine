@@ -1,0 +1,452 @@
+// Linux/host-only virtual mechanism. All command and control logic is linked from src/.
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fcntl.h>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unistd.h>
+
+#include "Arduino.h"
+#include "VL6180X.h"
+#include "comms.hpp"
+#include "config.hpp"
+#include "encoder.hpp"
+#include "homing.hpp"
+#include "motor_driver.hpp"
+#include "state_machine.hpp"
+
+void setup();
+void loop();
+
+namespace
+{
+    constexpr double upper = 0;
+    constexpr double lower = -5400;
+    constexpr double countsPerMillimetre = Config::TRACKING_COUNTS_PER_MM;
+    struct Plant {
+        double position = -700;
+        double velocity = 0;
+        double encoderOrigin = 0;
+        double surfaceOffset = 10;
+        double obstruction = 1; // Above the upper stop means absent.
+        bool stalled = false, encoderFailed = false, reversed = false, driveReversed = false;
+        bool sensorFailed = false, missing = false, busFailed = false;
+        long frozenEncoder = 0;
+        int a = 0, b = 0, pwm = 0;
+
+        long encoder() const
+        {
+            if (encoderFailed) return frozenEncoder;
+            const long count = std::lround(position - encoderOrigin);
+            return reversed ? -count : count;
+        }
+
+        void tick()
+        {
+            const int direction = driveReversed ? a - b : b - a;
+            const double target = stalled || pwm < 110 ? 0 : direction * pwm * 0.004;
+            velocity += (target - velocity) / (pwm ? 12.0 : 5.0);
+            if (stalled) velocity = 0;
+            const double end = obstruction < upper && position <= obstruction ? obstruction : upper;
+            position += velocity;
+            if (position < lower || position > end)
+            {
+                position = std::max(lower, std::min(end, position));
+                velocity = 0;
+            }
+        }
+
+        int distance() const
+        {
+            return static_cast<int>(std::lround(surfaceOffset +
+                (position + Config::HOME_BACKOFF_COUNTS) / countsPerMillimetre));
+        }
+    } plant;
+
+    uint32_t clockMs = 0;
+    unsigned pausedTicks = 0;
+    std::deque<uint8_t> rx, tx;
+    unsigned wireBytes = 0;
+    bool ready = false;
+    uint32_t conversionStart = 0;
+    int conversion = 0, rangeStatus = 0;
+}
+
+SerialPort Serial;
+WirePort Wire;
+unsigned long millis() { return clockMs; }
+void pinMode(uint8_t, int) {}
+void digitalWrite(uint8_t pin, int value)
+{
+    if (pin == Config::MOTOR_A) plant.a = value;
+    if (pin == Config::MOTOR_B) plant.b = value;
+}
+void analogWrite(uint8_t pin, int value) { if (pin == Config::MOTOR_EN) plant.pwm = value; }
+void initialiseEncoder() { plant.encoderOrigin = plant.position; }
+long getEncoderPosition() { return plant.encoder(); }
+void setEncoderPosition(long position)
+{
+    plant.encoderOrigin = plant.position - (plant.reversed ? -position : position);
+}
+bool consumeEncoderOverflow() { return false; }
+bool zeroEncoderIfAt(long expected)
+{
+    if (plant.encoder() != expected) return false;
+    setEncoderPosition(0);
+    return true;
+}
+void SerialPort::begin(unsigned long) {}
+int SerialPort::available() { return rx.size(); }
+int SerialPort::read() { const int value = rx.front(); rx.pop_front(); return value; }
+int SerialPort::availableForWrite() { return 63 - tx.size(); }
+size_t SerialPort::write(const uint8_t* bytes, size_t count)
+{
+    tx.insert(tx.end(), bytes, bytes + count);
+    return count;
+}
+
+void VL6180X::configureDefault() { last_status = plant.busFailed ? 5 : 0; }
+#ifdef BASELINE_FIRMWARE
+uint8_t VL6180X::readReg(uint16_t) { return plant.missing ? 0xFF : 0xB4; }
+uint16_t VL6180X::readRangeSingleMillimeters()
+{
+    return std::max(0, std::min(255, plant.distance()));
+}
+uint8_t VL6180X::readRangeStatus()
+{
+    return plant.sensorFailed || plant.distance() < 1 || plant.distance() > 100 ? 7 : 0;
+}
+bool VL6180X::timeoutOccurred() { return plant.busFailed; }
+#endif
+void WirePort::beginTransmission(uint8_t) { wireBytes = 0; }
+size_t WirePort::write(uint8_t value) { if (++wireBytes == 2) reg = value; return 1; }
+uint8_t WirePort::endTransmission()
+{
+    if (plant.busFailed) { timedOut = true; return 5; }
+    if (plant.missing) return 2;
+    if (wireBytes == 3 && reg == VL6180X::SYSRANGE__START)
+    {
+        conversionStart = clockMs;
+        conversion = plant.distance();
+        rangeStatus = plant.sensorFailed || conversion < 1 || conversion > 100 ? 7 : 0;
+        ready = true;
+    }
+    if (wireBytes == 3 && reg == VL6180X::SYSTEM__INTERRUPT_CLEAR) ready = false;
+    return 0;
+}
+uint8_t WirePort::requestFrom(uint8_t, uint8_t count) { return count; }
+int WirePort::read()
+{
+    switch (reg)
+    {
+        case VL6180X::IDENTIFICATION__MODEL_ID: return 0xB4;
+        case VL6180X::SYSTEM__INTERRUPT_CONFIG_GPIO: return 0x24;
+        case VL6180X::RESULT__INTERRUPT_STATUS_GPIO:
+            return ready && clockMs - conversionStart >= 18 ? 4 : 0;
+        case VL6180X::RESULT__RANGE_STATUS: return rangeStatus << 4;
+        case VL6180X::RESULT__RANGE_VAL: return std::max(0, std::min(255, conversion));
+        default: return -1;
+    }
+}
+
+namespace
+{
+    void advance()
+    {
+        ++clockMs;
+#ifndef BASELINE_FIRMWARE
+        testMotorTimerTick();
+#endif
+        plant.tick();
+        if (pausedTicks) --pausedTicks;
+        else loop();
+    }
+
+    bool control(const std::string& line)
+    {
+        std::istringstream input(line);
+        std::string action;
+        double value = 0;
+        input >> action >> value;
+        if (action == "quit") return false;
+        if (action == "reset") { rx.clear(); tx.clear(); ready = false; pausedTicks = 0; setup(); }
+        else if (action == "pause")
+            pausedTicks = static_cast<unsigned>(std::max(0.0, std::min(5000.0, value)));
+        else if (action == "stall") plant.stalled = value != 0;
+        else if (action == "obstruction") plant.obstruction = value;
+        else if (action == "sensor") plant.sensorFailed = value != 0;
+        else if (action == "missing") plant.missing = value != 0;
+        else if (action == "bus") plant.busFailed = value != 0;
+        else if (action == "reverse") plant.reversed = value != 0;
+        else if (action == "reverse-drive") plant.driveReversed = value != 0;
+        else if (action == "position")
+        {
+            plant.position = std::max(lower, std::min(upper, value));
+            plant.velocity = 0;
+        }
+        else if (action == "encoder")
+        {
+            plant.frozenEncoder = plant.encoder();
+            plant.encoderFailed = value != 0;
+        }
+        else if (action == "surface") plant.surfaceOffset = value;
+        std::cout << "plant " << clockMs << ' ' << plant.position << ' ' << plant.velocity
+                  << ' ' << plant.encoder() << ' ' << plant.pwm << ' ' << plant.distance()
+                  << ' ' << static_cast<int>(getLifterState()) << ' ' << isHomed() << std::endl;
+        return true;
+    }
+
+    void readUart(int master)
+    {
+        uint8_t bytes[128];
+        const ssize_t count = read(master, bytes, sizeof(bytes));
+        for (ssize_t index = 0; index < count && rx.size() < 63; ++index)
+            rx.push_back(bytes[index]);
+    }
+
+    void writeUart(int master)
+    {
+        uint8_t bytes[63];
+        const size_t count = std::min(tx.size(), sizeof(bytes));
+        std::copy_n(tx.begin(), count, bytes);
+        if (count == 0) return;
+        const ssize_t sent = write(master, bytes, count);
+        if (sent > 0) tx.erase(tx.begin(), tx.begin() + sent);
+        else if (sent < 0 && errno == EIO) tx.clear();
+    }
+}
+
+#ifndef BASELINE_FIRMWARE
+namespace
+{
+    struct Experiment {
+        uint32_t seed = 0x4c494654;
+        unsigned cycle = 0;
+        uint8_t sequence = 0;
+        uint8_t pingId = 254;
+        uint32_t lastPing = 0;
+        std::deque<std::string> history;
+        std::deque<Packet> responses;
+
+        void log(const std::string& event)
+        {
+            if (history.size() == 32) history.pop_front();
+            history.push_back(std::to_string(clockMs) + " " + event);
+        }
+
+        void require(bool condition, const char* evidence)
+        {
+            if (condition) return;
+            std::cerr << "seed=0x4c494654 cycle=" << cycle << " ms=" << clockMs
+                      << " state=" << static_cast<int>(getLifterState())
+                      << " fault=" << static_cast<int>(getFaultCode())
+                      << " encoder=" << plant.encoder() << " pwm=" << plant.pwm
+                      << " distance=" << plant.distance() << ": " << evidence << '\n';
+            for (const auto& event : history) std::cerr << event << '\n';
+            std::exit(1);
+        }
+
+        void send(Command command, uint8_t id, int32_t value = 0)
+        {
+            uint8_t frame[Protocol::PacketLength];
+            Protocol::encode(Packet(static_cast<uint8_t>(command), id, value, 0), frame);
+            rx.insert(rx.end(), frame, frame + sizeof(frame));
+            if (command != Command::Ping)
+                log("command " + std::to_string(static_cast<uint8_t>(command)) +
+                    " sequence " + std::to_string(id) + " value " + std::to_string(value));
+        }
+
+        void tick()
+        {
+            const bool sendingPing = clockMs - lastPing >= 300 && rx.empty();
+            if (sendingPing)
+            {
+                lastPing = clockMs;
+                pingId = sequence == 254 ? 253 : 254;
+                send(Command::Ping, pingId);
+            }
+            advance();
+            while (tx.size() >= Protocol::PacketLength)
+            {
+                uint8_t frame[Protocol::PacketLength];
+                for (auto& byte : frame) { byte = tx.front(); tx.pop_front(); }
+                Packet packet;
+                require(Protocol::decode(frame, packet) == Protocol::DecodeStatus::Valid, "bad TX");
+                if (!sendingPing || packet.sequence != pingId || packet.command != static_cast<uint8_t>(Response::Ack))
+                    responses.push_back(packet);
+                if (responses.size() > 32) responses.pop_front();
+            }
+        }
+
+        Packet expect(Response type, uint8_t id, unsigned limit)
+        {
+            for (unsigned elapsed = 0; elapsed <= limit; ++elapsed)
+            {
+                for (auto it = responses.begin(); it != responses.end(); ++it)
+                {
+                    if (it->command == static_cast<uint8_t>(type) && it->sequence == id)
+                    {
+                        const Packet packet = *it;
+                        responses.erase(it);
+                        return packet;
+                    }
+                    if (type != Response::Fault && it->command == static_cast<uint8_t>(Response::Fault))
+                        require(false, "unexpected fault frame");
+                    if (it->sequence == id && it->command == static_cast<uint8_t>(Response::Nack))
+                        require(false, "command rejected");
+                }
+                tick();
+            }
+            require(false, "expected event not received");
+            return Packet();
+        }
+
+        void wait(unsigned duration)
+        {
+            for (unsigned i = 0; i < duration; ++i) tick();
+        }
+
+        void move(int target)
+        {
+            const uint8_t id = ++sequence;
+            send(Command::MoveAbsolute, id, target);
+            expect(Response::Ack, id, 20);
+            const Packet complete = expect(Response::MoveComplete, id, 5000);
+            require(std::abs(complete.value - target) <= Config::MOVE_TOLERANCE_COUNTS, "move target");
+            wait(40);
+            require(!plant.pwm && isHomed() && getLifterState() == LifterState::Idle, "move did not settle");
+            require(std::abs(plant.encoder() - target) <= Config::MOVE_TOLERANCE_COUNTS, "coast outside tolerance");
+        }
+
+        void run(unsigned cycles)
+        {
+            clockMs = UINT32_MAX - 4000;
+            const uint32_t start = clockMs;
+            lastPing = clockMs;
+            setup();
+            for (cycle = 0; cycle < cycles; ++cycle)
+            {
+                responses.clear();
+                seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+                const uint8_t home = ++sequence;
+                send(Command::Home, home);
+                expect(Response::Ack, home, 20);
+                expect(Response::HomeCandidate, home, 7500);
+                require(!plant.pwm && !isHomed() && plant.position < -300, "candidate invariant");
+                send(Command::ConfirmHome, home);
+                expect(Response::HomeComplete, home, 20);
+                expect(Response::Ack, home, 20);
+                move(-100 - seed % 100);
+                move(-25);
+                plant.surfaceOffset = 16;
+                wait(400);
+                const uint8_t track = ++sequence;
+                send(Command::StartTracking, track);
+                expect(Response::Ack, track, 20);
+                send(Command::GetDiagnostic, 248, 18);
+                const Packet ordering = expect(Response::Diagnostic, 248, 20);
+                require(ordering.flags == 1 && ordering.value == track, "tracking sequence not committed");
+                wait(2400);
+                require(getLifterState() == LifterState::Tracking && !plant.pwm &&
+                        std::abs(plant.distance() - 10) <= Config::TRACKING_DEADBAND_MM,
+                        "tracking did not converge");
+                if (cycle % 7 == 0)
+                {
+                    log("inject range loss then recover");
+                    plant.sensorFailed = true;
+                    require(expect(Response::Fault, track, 1500).flags ==
+                            static_cast<uint8_t>(FaultCode::SensorTimeout), "wrong injected fault");
+                    require(!plant.pwm && !isHomed(), "fault did not inhibit drive");
+                    plant.sensorFailed = false;
+                    wait(500);
+                    send(Command::ClearFault, 249);
+                    expect(Response::Ack, 249, 20);
+                    require(!isHomed() && !plant.pwm, "recovery resumed motion");
+                }
+                else
+                {
+                    send(Command::Stop, 249);
+                    expect(Response::Ack, 249, 20);
+                }
+                require(getLifterState() == LifterState::Idle, "cycle did not return to Idle");
+            }
+            int32_t faults = 0;
+            uint8_t flags = 0;
+            require(readDiagnostic(8, clockMs, faults, flags) &&
+                    faults == static_cast<int32_t>((cycles + 6) / 7), "fault counter mismatch");
+            uint8_t invalid[Protocol::PacketLength];
+            Protocol::encode(Packet(static_cast<uint8_t>(Command::Ping), 21, 0, 0), invalid);
+            invalid[8] ^= 1;
+            for (unsigned count = 0; count < 65540; ++count)
+            {
+                rx.insert(rx.end(), invalid, invalid + sizeof(invalid));
+                tick();
+            }
+            require(getCommsCounter(0) == UINT16_MAX && !plant.pwm, "CRC counter did not saturate");
+            std::cout << cycles << " complete cycles, " << faults
+                      << " injected and recovered sensor faults; elapsed=" << clockMs - start
+                      << " virtual ms; seed=0x4c494654; CRC counter saturated\n";
+        }
+    };
+}
+#endif
+
+int main(int argc, char** argv)
+{
+#ifndef BASELINE_FIRMWARE
+    if (argc == 3 && std::strcmp(argv[1], "--cycles") == 0)
+    {
+        Experiment().run(std::stoul(argv[2]));
+        return 0;
+    }
+#endif
+    const double speed = argc == 2 ? std::strtod(argv[1], nullptr) : 1.0;
+    if (!(speed >= 0.5 && speed <= 3.0)) return 2;
+    const int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (master < 0 || grantpt(master) || unlockpt(master) || !ptsname(master))
+    {
+        std::perror("pseudo-terminal");
+        return 2;
+    }
+    if (fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK) < 0) return 2;
+    setup();
+    std::cout << ptsname(master) << std::endl;
+    std::string pending;
+    auto last = std::chrono::steady_clock::now();
+    double available = 0;
+    bool running = true;
+    while (running)
+    {
+        char input[256];
+        const ssize_t count = read(STDIN_FILENO, input, sizeof(input));
+        if (count == 0) break;
+        if (count > 0) pending.append(input, count);
+        size_t end;
+        while ((end = pending.find('\n')) != std::string::npos)
+        {
+            running = control(pending.substr(0, end));
+            pending.erase(0, end + 1);
+            if (!running) break;
+        }
+        readUart(master);
+        const auto now = std::chrono::steady_clock::now();
+        available += std::chrono::duration<double, std::milli>(now - last).count() * speed;
+        last = now;
+        while (available >= 1.0)
+        {
+            advance();
+            writeUart(master);
+            available -= 1.0;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    close(master);
+}
