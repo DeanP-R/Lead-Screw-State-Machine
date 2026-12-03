@@ -13,8 +13,8 @@ namespace Config
 
     // Automatic movement remains inhibited until physical commissioning.
     constexpr bool COMMISSIONING_COMPLETE = false;
-    constexpr bool MOTOR_DIRECTION_VERIFIED = false;
-    constexpr bool HOMING_VERIFIED = false;
+    constexpr bool MOTOR_DIRECTION_VERIFIED = true;
+    constexpr bool HOMING_VERIFIED = true;
     constexpr bool TRAVEL_LIMITS_VERIFIED = false;
     constexpr bool FEEDBACK_DIRECTION_VERIFIED = false;
     constexpr bool AUTO_HOME_ON_STARTUP = false;
@@ -22,14 +22,14 @@ namespace Config
     static_assert(!AUTO_TRACK_ON_STARTUP, "Tracking requires confirmed home and explicit START");
     // Temporarily enable only for supervised, short direction-check jogs.
     constexpr bool COMMISSIONING_JOG_ENABLED = false;
-    constexpr long COMMISSIONING_MAX_JOG_COUNTS = 100;
+    constexpr long COMMISSIONING_MAX_JOG_COUNTS = 500;
 
     // Supervised, post-home range survey. Expand the provisional minimum only
     // in reviewed stages; zero is the backed-off home position.
-    constexpr bool TRAVEL_SURVEY_ENABLED = false;
-    constexpr long TRAVEL_SURVEY_MIN_COUNTS = -500;
+    constexpr bool TRAVEL_SURVEY_ENABLED = true;
+    constexpr long TRAVEL_SURVEY_MIN_COUNTS = -6000;
     constexpr long TRAVEL_SURVEY_MAX_COUNTS = 0;
-    constexpr long TRAVEL_SURVEY_MAX_STEP_COUNTS = 100;
+    constexpr long TRAVEL_SURVEY_MAX_STEP_COUNTS = 500;
     constexpr unsigned long TRAVEL_SURVEY_STALL_TIME_MS = 500;
     constexpr unsigned long TRAVEL_SURVEY_TIMEOUT_MS = 3000;
 
@@ -104,7 +104,7 @@ namespace Config
     static_assert(HOME_SEEK_ENCODER_DIRECTION == 1 || HOME_SEEK_ENCODER_DIRECTION == -1,
                   "Invalid home direction");
     constexpr uint8_t SENSOR_I2C_ADDRESS = 0x29;
-    constexpr long TRACKING_COUNTS_PER_MM = 10;
+    constexpr long TRACKING_COUNTS_PER_MM = 356;
     constexpr long TRACKING_MIN_CORRECTION_COUNTS = 5;
     constexpr long TRACKING_MAX_CORRECTION_COUNTS = 40;
     constexpr unsigned long TRACKING_SETTLE_MS = 150;

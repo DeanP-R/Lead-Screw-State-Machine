@@ -200,6 +200,9 @@ class Session:
         self.next_ping = time.monotonic()
         self.fault_pending = False
         self.page_count = 19
+        self.monitor_enabled = False
+        self.distance_sample = None
+        self.next_monitor = 0.0
 
     def next_sequence(self):
         self.sequence = (self.sequence + 1) % 256
@@ -217,6 +220,31 @@ class Session:
             self.next_ping = now + 0.30
         for frame in self.parser.feed(self.port.read(64)):
             command, sequence, value, flags = frame
+
+            if command == 0x86:
+                self.distance_sample = (
+                    sequence, value, flags, time.monotonic()
+                )
+
+            elif command == 0x87:
+                sample = self.distance_sample
+                if (
+                    self.monitor_enabled
+                    and sample is not None
+                    and sample[0] == sequence
+                    and time.monotonic() - sample[3] < 0.25
+                    and time.monotonic() >= self.next_monitor
+                ):
+                    valid = bool(sample[2] & 0x80)
+                    distance = (
+                        f"{sample[1]} mm" if valid else "INVALID"
+                    )
+                    self.emit(
+                        f"ToF: {distance} | "
+                        f"Encoder: {value} counts | "
+                        f"State: {state_name(flags & 0x0F)}"
+                    )
+                    self.next_monitor = time.monotonic() + 0.5
             if command in (0x80, 0x81) and sequence == self.heartbeat and sequence != reserved:
                 continue
             if command in (0x83, 0x84, 0x85, 0x89):
@@ -311,7 +339,7 @@ def run(port, console, emit=print, boot_delay=2.0):
     if not console:
         return
     inbox = queue.Queue()
-    emit("Console commands: " + ", ".join(COMMANDS) + ", diagnostics, quit")
+    emit("Console commands: " + ", ".join(COMMANDS) + ", diagnostics, monitor, quit")
     threading.Thread(target=console_reader, args=(inbox,), daemon=True).start()
     next_transition = time.monotonic()
     last_transition = None
@@ -325,7 +353,15 @@ def run(port, console, emit=print, boot_delay=2.0):
             if line == "quit":
                 return
             try:
-                if line == "diagnostics":
+                if line == "monitor":
+                    session.monitor_enabled = not session.monitor_enabled
+                    if session.monitor_enabled:
+                        session.distance_sample = None
+                        session.command("telemetry-on")
+                        emit("Live monitor enabled")
+                    else:
+                        emit("Live monitor disabled")
+                elif line == "diagnostics":
                     session.diagnostics(range(session.page_count))
                 elif line:
                     name, *args = line.split()
