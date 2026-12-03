@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lifter verification bench</title>
+<style>
+:root{color-scheme:dark;--bg:#13191c;--panel:#1c2529;--line:#37464d;--ink:#e7eeed;--muted:#abbac0;--accent:#abdfb3;--warn:#facf8e}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px system-ui,sans-serif}
+header{max-width:1440px;margin:auto;padding:28px 30px 18px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:15px;align-items:center}
+h1{font-size:clamp(23px,4vw,36px);margin:0 0 4px;letter-spacing:-.04em}h2{font-size:16px;margin:0 0 12px}p{color:var(--muted);line-height:1.45;margin:5px 0 13px}
+main{max-width:1440px;margin:auto;display:grid;grid-template-columns:minmax(290px,330px) minmax(0,1fr);gap:16px;padding:18px 30px}
+article{min-width:0}.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+label{display:block;font-weight:600;margin:9px 0 5px}select,button,input{font:inherit}select,button{color:var(--ink);border:1px solid var(--line);border-radius:7px;background:#273238;padding:7px 10px}select{width:100%}button{cursor:pointer}button:hover{border-color:var(--accent)}button:disabled{opacity:.45;cursor:default}.primary{background:var(--accent);color:#16221a;font-weight:700}.danger{color:var(--warn)}
+.row{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin:7px 0}.link{color:var(--accent);text-decoration:none}small{color:var(--muted)}#state{color:var(--accent);white-space:nowrap;font-weight:700}
+canvas{width:100%;height:172px;display:block;background:#151c20;border:1px solid var(--line);border-radius:8px}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:7px;margin:12px 0 0}.stat{background:#151e22;border-radius:6px;padding:8px;min-height:56px}.stat b{display:block;margin-top:5px;font:13px ui-monospace,monospace;overflow-wrap:anywhere}
+pre{font:12px/1.48 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;background:#151c20;padding:11px;border-radius:7px;max-height:36vh;overflow:auto;margin:0}
+#source{max-height:52vh}details summary{cursor:pointer;color:var(--accent);font-weight:600}.muted{color:var(--muted)}#message{color:var(--warn)}#resultList{max-height:132px;overflow:auto}
+@media(max-width:780px){main{grid-template-columns:1fr;padding:14px}header{padding:18px 14px;align-items:flex-start}.stats{grid-template-columns:repeat(auto-fit,minmax(115px,1fr))}}
+</style>
+<header><div><h1>Lifter verification bench</h1><p>Production logic on the virtual plant. Timing and position shown here are simulated.</p></div><div id="state" aria-live="polite">Ready</div></header>
+<main>
+<aside>
+<section class="panel"><h2>Verification scenarios</h2>
+<label for="scenario">Select a scenario</label><select id="scenario"></select><p id="explain"></p>
+<label for="speed">Playback <span id="speedText">1.0×</span></label><input id="speed" type="range" min=".25" max="3" step=".25" value="1">
+<label><input type="checkbox" id="pause" checked> Pause between stages</label>
+<div class="row"><button class="primary" id="start">Run selected</button><button id="all">Run all 20</button></div>
+<div class="row"><button id="continue" disabled>Continue stage</button><button id="cancel" class="danger">Stop run</button></div>
+<div class="row"><a class="link" href="/export" download="lifter-demo-results.json">Export latest run as JSON</a></div>
+<p id="message" role="status"></p><small>Accelerated endurance and standalone test subprocesses report their actual output. Playback speed applies to live plant runs.</small>
+</section>
+<section class="panel"><details open><summary>Bench controls and manual fault injection</summary><p>Run Manual bench for free operation. In a live test, manual changes may cause an assertion to fail.</p>
+<div class="row" id="bench"></div>
+<label for="inject">Plant intervention</label><select id="inject"></select>
+<div class="row"><button id="apply">Apply intervention</button></div></details></section>
+<section class="panel"><h2>Run results</h2><div id="resultList" class="muted">No completed run</div></section>
+</aside>
+<article>
+<section class="panel"><h2 id="progress">Virtual mechanism</h2><canvas id="plant" aria-label="Plot of simulated carriage, target and obstruction against physical travel limits" role="img"></canvas><div class="stats" id="stats"></div></section>
+<section class="panel"><h2>Live diagnostics and assertions</h2><pre id="output" tabindex="0"></pre></section>
+<section class="panel"><details id="evidence"><summary>Evidence and source assertions</summary><div class="row"><select id="sourceSelect" aria-label="Source evidence"></select></div><label><input type="checkbox" id="assertionsOnly"> Show assertion lines only</label><p id="note"></p><pre id="source" tabindex="0"></pre><div class="row"><button id="verify">Run complete automated verification</button></div></details></section>
+</article>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+let cursor=0, telemetry={}, menu, generation=0, sourceText="";
+const fn=(value,d=0)=>Number.isFinite(value)?value.toFixed(d):'—';
+function options(element,pairs){element.replaceChildren(...pairs.map(([id,label])=>new Option(label,id)));}
+async function request(action,parameters={}){
+ const r=await fetch('/',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...parameters})});
+ const data=await r.json();$('message').textContent=data.error||'';return r.ok;
+}
+async function start(s){
+ generation++;
+ if(await request('run',{scenario:s,speed:Number($('speed').value),pause:$('pause').checked})){cursor=0;$('output').textContent='';telemetry={};}
+}
+function info(container,key,value){
+ const item=document.createElement('div');item.className='stat';
+ const label=document.createElement('small');label.textContent=key;
+ const text=document.createElement('b');text.textContent=value;
+ item.append(label,text);container.append(item);
+}
+function render(data){
+ telemetry=data.snapshot;
+ const t=telemetry,present=t.clock!==undefined, off=x=>x>=0?fn(x):'—';
+ $('state').textContent=data.status;
+ $('continue').disabled=!data.paused;
+ $('progress').textContent=data.progress||'Virtual mechanism';
+ $('stats').replaceChildren();
+ const value=[
+  ['Revision · virtual elapsed',present?`${t.revision} · ${fn(t.elapsed)} ms`:'—'],
+  ['Firmware state',menu.states[t.state]||'—'],['Active fault',present?((t.fault===0?'None':menu.faults[t.fault])||`Code ${fn(t.fault)}`):'—'],
+  ['Motor enable · PWM',present?`${t.pwm?'ON':'OFF'} · ${fn(t.pwm)} / 255`:'—'],
+  ['Commanded direction',present?(t.direction>0?'Positive':t.direction<0?'Negative':'Stopped'):'—'],
+  ['Physical position · velocity',present?`${fn(t.position,1)} · ${fn(t.velocity,3)} counts/ms`:'—'],
+  ['Encoder · observed velocity',present?`${fn(t.encoder)} · ${fn(t.encoder_velocity,3)} counts/ms`:'—'],
+  ['ToF · validity',present?`${fn(t.tof)} mm · ${t.valid?'valid':t.tof_timeout?'I²C / sample timeout':'invalid'}`:'—'],
+  ['Target · standoff',present?`${t.revision==='4621f8c'?'n/a':fn(t.target)} counts · ${fn(t.standoff)} mm`:'—'],
+  ['Home · clock wraps',present?`${t.homed?'Valid':'Invalid'} · ${fn(t.wraps)}`:'—'],
+  ['Operation elapsed',present?`${t.revision==='4621f8c'?'n/a':fn(t.operation_elapsed)+' virtual ms'}`:'—'],
+  ['Seek · backoff · move limit',present?`${fn(t.seek_ms)} · ${fn(t.backoff_ms)} · ${fn(t.move_ms)} ms`:'—'],
+  ['Move progress watchdog',present?`${fn(t.progress_ms)} ms`:'—'],
+  ['Lease · cutoff · sensor loss',present?`${off(t.lease_ms)} · ${off(t.cutoff_ms)} · ${fn(t.sensor_ms)} ms`:'—'],
+  ['Wire transaction budget',present?`${t.wire_us?fn(t.wire_us)+' µs':'Disabled'}`:'—'],
+  ['Mark → PWM off',t.disable_ms>=0?`${fn(t.disable_ms)} ms · encoder Δ ${fn(t.disable_displacement)} · plant Δ ${fn(t.disable_physical,1)} counts`:'—'],
+  ['Transitions · disallowed · unexpected enable ticks',present?`${fn(t.transitions)} · ${fn(t.unexpected_transitions)} · ${fn(t.unintended_enables)}`:'—'],
+  ['Last command',data.command||'—'],['Admission / rejection',data.response||'—']
+ ];
+ value.forEach(([k,v])=>info($('stats'),k,v));
+ if(data.events.length){
+   const out=$('output'), follow=out.scrollHeight-out.scrollTop-out.clientHeight<40;
+   out.textContent+=data.events.filter(e=>e.kind==='log').map(e=>`[${e.virtual_ms===null?' —  ':String(e.virtual_ms).padStart(5)} ms] ${e.message}`).join('\n')+'\n';
+   if(follow)out.scrollTop=out.scrollHeight;
+ }
+ $('resultList').textContent=data.results.length?data.results.map(x=>`${menu?.scenarios[x.scenario]?.[0]||x.scenario} · ${x.result}`).join('\n'):'No completed run';
+ $('resultList').style.whiteSpace='pre-line';
+ draw();
+}
+function draw(){
+ const t=telemetry,c=$('plant'),ctx=c.getContext('2d'), w=c.clientWidth,h=c.clientHeight;
+ const dpi=window.devicePixelRatio||1;c.width=w*dpi;c.height=h*dpi;ctx.scale(dpi,dpi);
+ ctx.font='12px system-ui';ctx.fillStyle='#abbac0';
+ if(t.position===undefined){ctx.fillText('Live mechanism appears when a virtual lifter is running.',14,34);return;}
+ const x0=38,x1=w-38,y=78, span=t.upper-t.lower;
+ const x=v=>Math.max(x0,Math.min(x1,x0+(v-t.lower)*(x1-x0)/span));
+ const line=(a,b,y,color,width=2)=>{ctx.beginPath();ctx.moveTo(a,y);ctx.lineTo(b,y);ctx.strokeStyle=color;ctx.lineWidth=width;ctx.stroke();};
+ line(x0,x1,y,'#60747c',4);line(x0,x1,y+14,'#37464d');
+ for(const [v,text] of [[t.lower,'Lower stop'],[t.upper,'Upper stop']]){
+   const xx=x(v);ctx.fillStyle='#aabec3';ctx.fillRect(xx-3,y-25,6,52);
+   ctx.textAlign=v===t.lower?'left':'right';ctx.fillText(text,xx,y+46);
+   ctx.fillText(`${fn(v)} counts`,xx,y+63);
+ }
+ if(t.obstruction<t.upper){
+   const xx=x(t.obstruction);ctx.fillStyle='#facf8e';ctx.fillRect(xx-3,y-29,6,60);
+ }
+ if(t.homed&&[2,3].includes(t.state)){
+   const xx=x(t.origin+t.target*t.encoder_sign);ctx.fillStyle='#8ebce1';ctx.fillRect(xx-2,y-21,4,45);
+ }
+ const carriage=x(t.position);
+ ctx.fillStyle=t.pwm?'#abdfb3':'#d3dddf';ctx.fillRect(carriage-7,y-14,14,30);
+ if(t.pwm&&t.direction){
+   const end=carriage+20*Math.sign(t.direction);line(carriage,end,y-27,'#abdfb3');
+   ctx.beginPath();ctx.moveTo(end,y-27);ctx.lineTo(end-6*Math.sign(t.direction),y-32);
+   ctx.lineTo(end-6*Math.sign(t.direction),y-22);ctx.fill();
+ }
+ ctx.textAlign='left';ctx.fillStyle='#abbac0';ctx.fillText('Carriage  ■    Target  │ blue    Obstruction  │ amber',14,25);
+}
+async function showSource(){
+ const key=$('sourceSelect').value;
+ $('note').textContent=menu.notes[key]||'Git diff of selected production files. The historical probe adapter supplies simulated I/O, while firmware comes from the specified commits.';
+ const response=await fetch('/source/'+key);sourceText=(await response.json()).text;filterSource();
+}
+function filterSource(){
+ $('source').textContent=$('assertionsOnly').checked?sourceText.split('\n')
+   .filter(line=>/assert|expect\(|require\(|abort/i.test(line)).join('\n'):sourceText;
+}
+async function poll(){
+ const stamp=generation;
+ try{
+   const data=await (await fetch('/state/'+cursor)).json();
+   if(stamp===generation){cursor=data.cursor;render(data);}
+ }catch(error){$('message').textContent='Waiting for local demo server';}
+ setTimeout(poll,170);
+}
+(async()=>{
+ menu=await (await fetch('/menu')).json();
+ options($('scenario'),Object.entries(menu.scenarios).map(([k,v],i)=>[k,i<20?`${i+1}. ${v[0]}`:v[0]]));
+ const explain=()=>{$('explain').textContent=menu.scenarios[$('scenario').value][1];};
+ $('scenario').onchange=explain;explain();
+ ['home','confirm','away','near','track','stop','clear','finish'].forEach(action=>{
+   const b=document.createElement('button');b.textContent=action==='finish'?'Finish bench':action;b.onclick=()=>request('manual',{value:action});$('bench').append(b);
+ });
+ options($('inject'),[...menu.manual,'disconnect','reconnect'].map(x=>[x,x]));
+ $('apply').onclick=()=>request('manual',{value:$('inject').value});
+ $('start').onclick=()=>start($('scenario').value);$('all').onclick=()=>start('all');
+ $('continue').onclick=()=>request('continue');$('cancel').onclick=()=>request('cancel');
+ $('speed').oninput=()=>{$('speedText').textContent=Number($('speed').value).toFixed(2)+'×';};
+ $('speed').onchange=()=>request('speed',{value:$('speed').value});
+ options($('sourceSelect'),[['demo','Interactive assertions'],['native','Native Unity tests'],['protocol','Python protocol tests'],['scenarios','Named scenarios and fuzz'],['endurance','Endurance assertions'],['comparison','Mutation harness'],['changes','Original → current source diff'],['sequence-change','Intermediate → current source diff']]);
+ $('sourceSelect').onchange=showSource;$('assertionsOnly').onchange=filterSource;$('evidence').ontoggle=()=>{if($('evidence').open)showSource();};
+ $('verify').onclick=()=>start('verify');
+ window.addEventListener('resize',draw);poll();
+})();
+</script>
+</html>

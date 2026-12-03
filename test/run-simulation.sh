@@ -17,10 +17,15 @@ for profile in survey tracking jog; do
         sed -i '/constexpr bool COMMISSIONING_JOG_ENABLED/s/false/true/' "$build/config.hpp"
         scenarios=(jog)
     fi
+    selected=()
+    for scenario in "${scenarios[@]}"; do
+        if [[ $# == 0 || " $* " == *" $scenario "* ]]; then selected+=("$scenario"); fi
+    done
+    if [[ ${#selected[@]} == 0 ]]; then continue; fi
     "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror -DUNIT_TEST ${SANITIZE_FLAGS:-} ${SIM_FLAGS:-} \
         -I test/simulation -I "$build" src/{main,comms,protocol,command_handler,control_logic,state_machine,motor_driver,homing,tracking,distance_sensor}.cpp \
         test/simulation/scenarios.cpp -o "$build/simulation"
-    for scenario in "${scenarios[@]}"; do
+    for scenario in "${selected[@]}"; do
         "$build/simulation" "$scenario"
     done
 done

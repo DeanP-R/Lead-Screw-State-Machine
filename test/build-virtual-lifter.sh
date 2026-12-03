@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 output=${1:?output executable path}
 profile=${2:-tracking}
+revision=${3:-}
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 source_dir=src
@@ -14,6 +15,11 @@ if [[ $profile == original-* ]]; then
     source_dir="$build/original/src"
     mode=-DBASELINE_FIRMWARE
     profile=${profile#original-}
+elif [[ -n $revision ]]; then
+    mkdir "$build/revision"
+    git archive "$revision" | tar -x -C "$build/revision"
+    cp "$build/revision/include/"*.hpp "$build/"
+    source_dir="$build/revision/src"
 else
     cp include/*.hpp "$build/"
 fi

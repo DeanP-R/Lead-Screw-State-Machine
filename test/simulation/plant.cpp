@@ -19,6 +19,8 @@
 #include "comms.hpp"
 #include "config.hpp"
 #include "encoder.hpp"
+#include "distance_sensor.hpp"
+#include "tracking.hpp"
 #include "homing.hpp"
 #include "motor_driver.hpp"
 #include "state_machine.hpp"
@@ -34,6 +36,7 @@ namespace
     struct Plant {
         double position = -700;
         double velocity = 0;
+        double motionScale = 1;
         double encoderOrigin = 0;
         double surfaceOffset = 10;
         double obstruction = 1; // Above the upper stop means absent.
@@ -52,7 +55,7 @@ namespace
         void tick()
         {
             const int direction = driveReversed ? a - b : b - a;
-            const double target = stalled || pwm < 110 ? 0 : direction * pwm * 0.004;
+            const double target = stalled || pwm < 110 ? 0 : direction * pwm * 0.004 * motionScale;
             velocity += (target - velocity) / (pwm ? 12.0 : 5.0);
             if (stalled) velocity = 0;
             const double end = obstruction < upper && position <= obstruction ? obstruction : upper;
@@ -73,6 +76,23 @@ namespace
 
     uint32_t clockMs = 0;
     unsigned pausedTicks = 0;
+    double playback = 1;
+    bool marked = false, motorAtMark = false;
+    uint32_t markedAt = 0;
+    long markedEncoder = 0;
+    double markedPosition = 0, physicalDisplacementAtDisable = 0;
+    int64_t disabledAfter = -1;
+    long displacementAtDisable = 0;
+    unsigned observedTransitions = 0, unexpectedTransitions = 0, unexpectedEnables = 0;
+    LifterState previousState = LifterState::Idle;
+
+    bool allowedTransition(LifterState from, LifterState to)
+    {
+        if (to == LifterState::Fault || to == LifterState::Idle) return true;
+        if (from == LifterState::Idle)
+            return to == LifterState::Homing || to == LifterState::Moving || to == LifterState::Tracking;
+        return from == LifterState::Homing && static_cast<int>(to) == 6; // Protocol 2 HOME candidate.
+    }
     std::deque<uint8_t> rx, tx;
     unsigned wireBytes = 0;
     bool ready = false;
@@ -168,6 +188,21 @@ namespace
         plant.tick();
         if (pausedTicks) --pausedTicks;
         else loop();
+        const auto state = getLifterState();
+        if (state != previousState)
+        {
+            ++observedTransitions;
+            if (!allowedTransition(previousState, state)) ++unexpectedTransitions;
+        }
+        previousState = state;
+        if (plant.pwm && state != LifterState::Homing && state != LifterState::Moving &&
+            state != LifterState::Tracking) ++unexpectedEnables;
+        if (marked && motorAtMark && !plant.pwm && disabledAfter < 0)
+        {
+            disabledAfter = static_cast<uint32_t>(clockMs - markedAt);
+            displacementAtDisable = plant.encoder() - markedEncoder;
+            physicalDisplacementAtDisable = plant.position - markedPosition;
+        }
     }
 
     bool control(const std::string& line)
@@ -177,6 +212,54 @@ namespace
         double value = 0;
         input >> action >> value;
         if (action == "quit") return false;
+        if (action == "playback") playback = std::max(0., std::min(3., value));
+        if (action == "clock") clockMs = static_cast<uint32_t>(
+            std::max(0., std::min(static_cast<double>(UINT32_MAX), value)));
+        if (action == "mark" || action == "stall" || action == "encoder" ||
+            action == "sensor" || action == "bus" || action == "reverse" ||
+            action == "reverse-drive" || action == "obstruction" || action == "pause")
+        {
+            marked = true;
+            motorAtMark = plant.pwm != 0;
+            markedAt = clockMs;
+            markedEncoder = plant.encoder();
+            markedPosition = plant.position;
+            physicalDisplacementAtDisable = 0;
+            disabledAfter = -1;
+            displacementAtDisable = 0;
+        }
+        if (action == "inspect")
+        {
+            const auto& sample = getLatestSensorSample();
+            int32_t target = 0, elapsed = 0;
+            uint8_t flags = 0;
+#ifndef BASELINE_FIRMWARE
+            readDiagnostic(3, clockMs, target, flags);
+            readDiagnostic(5, clockMs, elapsed, flags);
+#else
+            (void)flags;
+#endif
+            std::cout << "inspect " << clockMs << ' ' << plant.position << ' ' << plant.velocity
+                      << ' ' << plant.encoder() << ' ' << plant.pwm << ' ' << plant.b - plant.a
+                      << ' ' << sample.distanceMm << ' ' << sample.valid << ' ' << sample.timedOut
+                      << ' ' << static_cast<int>(getLifterState()) << ' ' << isHomed()
+                      << ' ' << static_cast<int>(getFaultCode()) << ' ' << plant.obstruction
+                      << ' ' << target << ' ' << plant.encoderOrigin << ' ' << (plant.reversed ? -1 : 1)
+                      << ' ' << getTrackingStandoff() << ' ' << elapsed
+                      << ' ' << disabledAfter << ' ' << displacementAtDisable << ' ' << physicalDisplacementAtDisable
+                      << ' ' << observedTransitions << ' ' << unexpectedTransitions << ' ' << unexpectedEnables
+                      << ' ' << lower << ' ' << upper << ' ' << Wire.timeout
+                      << ' ' << Config::HOME_SEEK_TIMEOUT_MS << ' ' << Config::MOVE_TIMEOUT_MS
+                      << ' ' << Config::SENSOR_TIMEOUT_MS << ' ' << Config::MOVE_STALL_TIME_MS
+                      << ' ' << Config::HOME_BACKOFF_TIMEOUT_MS
+#ifndef BASELINE_FIRMWARE
+                      << ' ' << Config::COMMUNICATION_TIMEOUT_MS << ' ' << int(Config::CONTROL_CUTOFF_MS)
+#else
+                      << " -1 -1"
+#endif
+                      << std::endl;
+            return true;
+        }
         if (action == "reset") { rx.clear(); tx.clear(); ready = false; pausedTicks = 0; setup(); }
         else if (action == "pause")
             pausedTicks = static_cast<unsigned>(std::max(0.0, std::min(5000.0, value)));
@@ -198,6 +281,7 @@ namespace
             plant.encoderFailed = value != 0;
         }
         else if (action == "surface") plant.surfaceOffset = value;
+        else if (action == "pace") plant.motionScale = std::max(0., std::min(1., value));
         std::cout << "plant " << clockMs << ' ' << plant.position << ' ' << plant.velocity
                   << ' ' << plant.encoder() << ' ' << plant.pwm << ' ' << plant.distance()
                   << ' ' << static_cast<int>(getLifterState()) << ' ' << isHomed() << std::endl;
@@ -326,7 +410,7 @@ namespace
             require(std::abs(plant.encoder() - target) <= Config::MOVE_TOLERANCE_COUNTS, "coast outside tolerance");
         }
 
-        void run(unsigned cycles)
+        void run(unsigned cycles, bool progress)
         {
             clockMs = UINT32_MAX - 4000;
             const uint32_t start = clockMs;
@@ -377,7 +461,14 @@ namespace
                     expect(Response::Ack, 249, 20);
                 }
                 require(getLifterState() == LifterState::Idle, "cycle did not return to Idle");
+                if (progress && (cycle + 1) % 250 == 0)
+                    std::cout << cycle + 1 << "/" << cycles
+                              << " · Idle, drive off · encoder " << plant.encoder()
+                              << " · virtual elapsed " << clockMs - start << " ms · "
+                              << unexpectedEnables << " unexpected enable ticks · "
+                              << unexpectedTransitions << " disallowed transitions" << std::endl;
             }
+            require(!unexpectedEnables && !unexpectedTransitions, "plant state/output invariant failed");
             int32_t faults = 0;
             uint8_t flags = 0;
             require(readDiagnostic(8, clockMs, faults, flags) &&
@@ -402,14 +493,15 @@ namespace
 int main(int argc, char** argv)
 {
 #ifndef BASELINE_FIRMWARE
-    if (argc == 3 && std::strcmp(argv[1], "--cycles") == 0)
+    if ((argc == 3 || argc == 4) && std::strcmp(argv[1], "--cycles") == 0)
     {
-        Experiment().run(std::stoul(argv[2]));
+        if (argc == 4 && std::strcmp(argv[3], "--progress") != 0) return 2;
+        Experiment().run(std::stoul(argv[2]), argc == 4);
         return 0;
     }
 #endif
-    const double speed = argc == 2 ? std::strtod(argv[1], nullptr) : 1.0;
-    if (!(speed >= 0.5 && speed <= 3.0)) return 2;
+    playback = argc == 2 ? std::strtod(argv[1], nullptr) : 1.0;
+    if (!(playback >= 0.1 && playback <= 3.0)) return 2;
     const int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (master < 0 || grantpt(master) || unlockpt(master) || !ptsname(master))
     {
@@ -438,7 +530,7 @@ int main(int argc, char** argv)
         }
         readUart(master);
         const auto now = std::chrono::steady_clock::now();
-        available += std::chrono::duration<double, std::milli>(now - last).count() * speed;
+        available += std::chrono::duration<double, std::milli>(now - last).count() * playback;
         last = now;
         while (available >= 1.0)
         {

@@ -15,6 +15,7 @@ Safety defaults deliberately inhibit all automatic motion. Commissioning flags, 
 - [Pre-change baseline](docs/reliability-baseline.md)
 - [Configuration reference and commissioning procedure](docs/commissioning.md)
 - [Engineering audit, verification matrix, and hardware checklist](docs/validation.md)
+- [Interactive verification demonstration](docs/interactive-demo.md)
 - [Virtual lifter and pseudo-terminal workflow](docs/virtual-lifter.md)
 - [Functional verification, original failure investigation and AVR review](docs/functional-verification.md)
 - [Diagnostic console examples](docs/console-examples.md)
