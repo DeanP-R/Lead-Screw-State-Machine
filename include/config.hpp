@@ -90,6 +90,7 @@ namespace Config
     constexpr unsigned long HOME_SEEK_MOTOR_TIMEOUT_MS = 12250;
     constexpr unsigned long HOME_BACKOFF_TIMEOUT_MS = 2500;
     constexpr unsigned long HOME_SETTLE_MS = 100;
+    constexpr unsigned long HOME_SETTLE_TIMEOUT_MS = 500;
 
     constexpr uint16_t TARGET_STANDOFF_MM = 10;
     constexpr uint16_t TRACKING_DEADBAND_MM = 2;

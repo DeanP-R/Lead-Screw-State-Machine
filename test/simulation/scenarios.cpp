@@ -509,6 +509,35 @@ int main(int argc, char** argv)
         setEncoderPosition(-294);
         assert(confirmHome(1, now) == RequestResult::InvalidState);
         expectFault(FaultCode::HomingZeroing);
+    } else if (!std::strcmp(test, "home-timeout")) {
+        assert(requestHoming(1, now) == RequestResult::Accepted);
+        for (uint32_t elapsed = 300; elapsed < 12000; elapsed += 300) {
+            renewCommunication(now);
+            setEncoderPosition(elapsed / 2);
+            tick(elapsed);
+            assert(pwm > 0 && getLifterState() == LifterState::Homing && !isHomed());
+        }
+        tick(12000);
+        expectFault(FaultCode::HomingSeekTimeout);
+    } else if (!std::strcmp(test, "home-envelope")) {
+        assert(requestHoming(1, now) == RequestResult::Accepted);
+        setEncoderPosition(4500);
+        tick(100);
+        setEncoderPosition(9000);
+        tick(200);
+        expectFault(FaultCode::HomingSeekTimeout);
+    } else if (!std::strcmp(test, "home-backoff-settle")) {
+        assert(requestHoming(1, now) == RequestResult::Accepted);
+        setEncoderPosition(30);
+        tick(50); tick(550); tick(650);
+        setEncoderPosition(-290);
+        tick(750);
+        assert(pwm == 0 && getLifterState() == LifterState::Homing);
+        setEncoderPosition(-310);
+        tick(850); tick(949);
+        assert(getLifterState() == LifterState::Homing);
+        tick(950);
+        assert(getLifterState() == LifterState::HomeCandidate && !isHomed());
     } else if (!std::strcmp(test, "backoff")) {
         assert(requestHoming(1, now) == RequestResult::Accepted);
         setEncoderPosition(25);

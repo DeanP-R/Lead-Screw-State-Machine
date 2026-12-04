@@ -27,6 +27,24 @@ namespace
         return result;
     }
 
+    void startSettling(Phase next, unsigned long now, long position)
+    {
+        stopMotor();
+        phase = next;
+        phaseStart = lastProgressTime = now;
+        lastProgressPosition = position;
+    }
+
+    bool hasSettled(unsigned long now, long position)
+    {
+        if (position != lastProgressPosition)
+        {
+            lastProgressPosition = position;
+            lastProgressTime = now;
+        }
+        return static_cast<uint32_t>(now - lastProgressTime) >= Config::HOME_SETTLE_MS;
+    }
+
     void beginBackoff(unsigned long now)
     {
         phase = Phase::Backoff;
@@ -92,9 +110,7 @@ HomingResult updateHoming(unsigned long now)
         if (static_cast<uint32_t>(now - lastProgressTime) >= stallWindow)
         {
             if (!moved) return finish(HomingResult::SeekNoMovement);
-            stopMotor();
-            phase = Phase::SeekSettle;
-            phaseStart = now;
+            startSettling(Phase::SeekSettle, now, position);
             return HomingResult::InProgress;
         }
         return HomingResult::InProgress;
@@ -102,7 +118,12 @@ HomingResult updateHoming(unsigned long now)
 
     if (phase == Phase::SeekSettle)
     {
-        if (static_cast<uint32_t>(now - phaseStart) >= Config::HOME_SETTLE_MS) beginBackoff(now);
+        const int64_t travel = (static_cast<int64_t>(position) - phaseStartPosition) *
+            Config::HOME_SEEK_ENCODER_DIRECTION;
+        if (travel >= Config::HOME_MAX_SEEK_COUNTS ||
+            static_cast<uint32_t>(now - phaseStart) >= Config::HOME_SETTLE_TIMEOUT_MS)
+            return finish(HomingResult::SeekTimeout);
+        if (hasSettled(now, position)) beginBackoff(now);
         return HomingResult::InProgress;
     }
 
@@ -119,9 +140,7 @@ HomingResult updateHoming(unsigned long now)
             return finish(HomingResult::BackoffReverseMovement);
         if (signedTravel >= Config::HOME_BACKOFF_COUNTS)
         {
-            stopMotor();
-            phase = Phase::BackoffSettle;
-            phaseStart = now;
+            startSettling(Phase::BackoffSettle, now, position);
             return HomingResult::InProgress;
         }
         if ((static_cast<int64_t>(position) - lastProgressPosition) *
@@ -140,8 +159,14 @@ HomingResult updateHoming(unsigned long now)
         return HomingResult::InProgress;
     }
 
-    if (static_cast<uint32_t>(now - phaseStart) < Config::HOME_SETTLE_MS)
-        return HomingResult::InProgress;
+    const int64_t backoff = (static_cast<int64_t>(phaseStartPosition) - position) *
+        Config::HOME_SEEK_ENCODER_DIRECTION;
+    if (backoff > Config::HOME_BACKOFF_COUNTS + Config::MOVE_MAX_COAST_COUNTS ||
+        static_cast<uint32_t>(now - phaseStart) >= Config::HOME_SETTLE_TIMEOUT_MS)
+        return finish(HomingResult::BackoffTimeout);
+    if (!hasSettled(now, position)) return HomingResult::InProgress;
+    if (backoff < Config::HOME_BACKOFF_COUNTS)
+        return finish(HomingResult::BackoffReverseMovement);
     phaseStartPosition = position;
     phase = Phase::Candidate;
     return HomingResult::ReferenceCandidate;
