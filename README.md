@@ -8,6 +8,8 @@ Safety defaults deliberately inhibit all automatic motion. Commissioning flags, 
 
 ## Documents
 
+- [Offline development report and verification results](docs/offline-commissioning-report.md)
+- [Commissioning commit baseline](docs/offline-baseline.md)
 - [Reconstruction evidence and implementation plan](docs/reconstruction.md)
 - [Architecture, state machine, motor, homing and tracking](docs/architecture.md)
 - [Binary serial protocol and diagnostics](docs/protocol.md)
@@ -29,6 +31,6 @@ SANITIZERS=1 bash test/verify.sh
 
 The suite includes native Unity, Python protocol and decoder tests, production C++ simulation and deterministic random testing. To use an installed Unity source directly, set `UNITY_SRC=.pio/libdeps/native/Unity/src`.
 
-Use `python3 val/lifter_diagnostics.py PORT` to inspect diagnostics. The optional `--console` mode supports commands and sends keepalives. Use `--events FILE` on the UART owner and `--follow FILE` on an observer to monitor without opening a second serial connection. A HOME candidate requires independent physical confirmation before referenced motion. Opening the port may reset the Nano.
+Use `python3 val/lifter_diagnostics.py PORT` to inspect diagnostics. The optional `--console` mode supports commands and sends keepalives. Add `--csv NEW.csv` for timestamped telemetry and motion events. Use `--events FILE` on the UART owner and `--follow FILE` on an observer to monitor without opening a second serial connection. A HOME candidate requires independent physical confirmation before referenced motion. Opening the port may reset the Nano.
 
-No upload is part of this work. Do not run an upload target until commissioning has completed and the configuration has been independently reviewed.
+The offline build is ready for staged, supervised bench testing using the commissioning procedure above. No hardware upload or physical validation was performed during offline development.

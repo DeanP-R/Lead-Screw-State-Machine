@@ -1,4 +1,4 @@
-# Binary serial protocol 2.1.0
+# Protocol 2 wire format and firmware 2.1.1
 
 ## Frame
 
@@ -31,7 +31,7 @@ All commands and responses use 10 bytes at 115,200 baud:
 | `0B` | DISABLE_TELEMETRY | ignored |
 | `10` | PING | ignored; renews the communication lease |
 | `11` | CONFIRM_HOME | ignored; use the current HOME sequence after independent physical verification |
-| `12` | GET_DIAGNOSTIC | page ID, 0–20 |
+| `12` | GET_DIAGNOSTIC | page ID, 0–23 |
 
 ## Responses and telemetry
 
@@ -43,7 +43,7 @@ All commands and responses use 10 bytes at 115,200 baud:
 | `83` | HOME_COMPLETE | encoder | 0 |
 | `84` | MOVE_COMPLETE | encoder | 0 |
 | `85` | FAULT | encoder | fault code |
-| `86` | DISTANCE | mm or `-1` | bit 7 valid; low 4 bits state |
+| `86` | DISTANCE | mm or `-1` | bit 7 raw valid, bit 6 extended flags present, bit 5 usable/fresh, bit 4 homed, low 4 bits state |
 | `87` | ENCODER | counts | low 4 bits state |
 | `88` | SENSOR_DIAGNOSTIC | VL6180X scaling/model/timeout/status packing | observed flags (`06` valid, `03` invalid) |
 | `89` | HOME_CANDIDATE | unreferenced encoder counts | 0 |
@@ -71,7 +71,7 @@ Request a page with GET_DIAGNOSTIC. A DIAGNOSTIC response echoes the request seq
 
 | Page | Value | Flags |
 |---:|---|---|
-| 0 | Firmware version bytes, currently `0x020100` | Raw MCUSR bits visible after bootloader; zero unavailable |
+| 0 | Firmware version bytes, currently `0x020101` | Raw MCUSR bits visible after bootloader; zero unavailable |
 | 1 | Encoder counts | Health bits |
 | 2 | Last observed nonzero encoder displacement | Current state |
 | 3 | Last operation target; for HOME the placeholder is zero | Active or last operation command |
@@ -93,10 +93,18 @@ Request a page with GET_DIAGNOSTIC. A DIAGNOSTIC response echoes the request seq
 | 19 | Last actionable command value | Command ID |
 | 20 | Last actionable command sequence | 0 accepted, NACK reason rejected, or `FF` if no command recorded |
 
+| 21 | Provisional encoder counts/mm | 0 |
+| 22 | Last target cutoff encoder count | Bit 0 move settling in progress |
+| 23 | Current configured tracking standoff in mm | 0 |
+
+Pages 21–23 and DISTANCE bits 4–6 are available from firmware 2.1.1. Older firmware leaves those flag bits zero. MOVE_COMPLETE contains the final settled encoder count for a powered move. The cutoff count can be queried separately via page 22 and belongs to the last cutoff, so record it before the next powered move reaches cutoff. Its initial value is zero. Telemetry timestamps from host clients are receive timestamps. A new telemetry sequence can carry the same sensor measurement as the preceding triplet.
+
 Pages 19–20 are available from firmware 2.1.0. GET_STATUS, PING and diagnostic polls do not replace the last actionable command. Admission is recorded even if the reply is dropped for lack of buffer space. The optional `--events` file is written by the UART owner, and `--follow` reads it without touching the serial device.
 
 Health bits are bit 0 confirmed home, bit 1 latest raw range valid, bit 2 fresh usable distance, and bit 3 communication lease stale. Fault pages describe a single latest snapshot. Check page 9 and the occurrence counter if correlating a multi-page read with new faults.
 
 Use `python3 val/lifter_diagnostics.py PORT` for a one-shot diagnostic dump and add `--console` for interactive commands, decoded events and keepalive. The host utility requires pyserial to open a port. Opening the Nano serial port can trigger reset.
+
+Use `--console --csv NEW.csv` to record complete triplets, events, missing sequences, incomplete groups and stream interruptions. CSV displacement uses page 21 and the current encoder origin, including the reset origin of an unhomed commissioning jog. Standoff is read at connection and updated on acknowledged local changes. CSV error is host-known target minus raw distance. PWM, direction and command targets still come from asynchronous diagnostics. Events carry their own motion sequence. Follow a CSV or events file with `--follow FILE` from a second terminal without opening UART.
 
 See the [fault and recovery guide](faults.md) for the complete code reference.

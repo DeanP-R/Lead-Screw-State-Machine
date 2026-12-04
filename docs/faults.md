@@ -11,7 +11,7 @@ A latched fault disables output, invalidates home and records a volatile snapsho
 | 05 | Backoff made insufficient initial progress | Check obstruction, drive and encoder. |
 | 06 | Backoff reversed | Check polarity and the actual backoff direction. |
 | 07 | Backoff stalled | Check for binding and feedback loss. |
-| 08 | Backoff exceeded time | Check binding and drive capability. |
+| 08 | Backoff exceeded time or coast allowance | Check binding, drive capability and residual motion. |
 | 09 | Reference moved or zeroing failed | Recheck physical clearance and encoder settling; repeat supervised reference. |
 | 10 | Sensor initialisation failed | Restore the sensor and bus. CLEAR_FAULT attempts initialisation again and rejects continued failure. |
 | 20 | Move stalled | Check encoder connection, load and binding. |
@@ -23,6 +23,7 @@ A latched fault disables output, invalidates home and records a volatile snapsho
 | 26 | Communication lease expired | Restore the control client and PING cadence. Start a new operation after clearing. |
 | 27 | Internal state invalid | Capture the state and firmware version before reset; investigate transition or output corruption. |
 | 28 | Encoder discontinuity or saturation | Check noise, wiring, mechanical disturbance and count accuracy. |
+| 29 | Movement failed to settle | Check coast, residual encoder activity and final position before clearing and rehoming. |
 | 30 | Usable distance stream lost | Restore fresh, consecutive valid data. CLEAR_FAULT rejects recovery until the validity check succeeds. |
 | 31 | Tracking correction cannot move inside the travel limits | Inspect standoff, placement, sign and limits. |
 | 32 | Tracking failed to converge | Inspect target reachability, feedback sign, sensor surface and mechanics. |

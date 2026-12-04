@@ -45,3 +45,23 @@ One virtual tick is 1 ms. The signed PWM request drives a first-order velocity m
 The sensor model returns transaction outcomes and register values; it does not emulate the I²C electrical bus or the Pololu startup register table. The motor model does not emulate load-dependent torque, L298N electrical behaviour or gravity. The UART approximates the 63-byte software buffer and uses a real OS PTY; it does not reproduce on-wire baud timing, USB latency, or DTR-triggered reset. Reset is an explicit plant action. Timer expiry uses the production timer tick logic with fake GPIO followed by AVR binary checks described in the verification report.
 
 Run the complete hardware-independent suite with `bash test/verify.sh`. Use `bash test/run-functional.sh` for the plant, actual Python clients and original-baseline probes alone. The deterministic endurance run can also be executed as `/tmp/virtual-lifter --cycles 3000` with a tracking profile. It records a fixed seed and the last 32 events if an assertion fails.
+
+## Commissioning plant and adverse profiles
+
+The current plant uses a 7,500-count stroke derived from the approximate 75 mm stroke and the provisional 100 counts/mm conversion. Nominal speed is proportional to PWM and anchored at 925 counts/s at PWM 165. Acceleration, breakaway, coast, asymmetry, backlash, noise and latency are assumed models. The nominal coast constant is 22 ms, selected to produce several to tens of counts of residual travel at the modeled speed. The nominal passive friction floor arrests unpowered motion below 0.008 counts/ms. Setting `coast-floor 0` exposes long exponential tails. With that setting the development sweep found a late encoder tick which correctly invalidated a home candidate. No fixed ToF bias is applied by default. Plant noise is quantised with the measured distance and uses a deterministic bounded random process. The historic comparator profiles retain their old stroke, scale and speed.
+
+Plant control commands accept values in counts, ms, PWM units or millimetres as indicated.
+
+| Controls | Model |
+|---|---|
+| `position`, `obstruction`, `stall` | Initial carriage position, upper-seek obstruction and instantaneous jam |
+| `pace`, `negative-scale`, `accel`, `coast`, `coast-floor` | Speed multipliers and first-order drive/coast time constants |
+| `minimum-pwm`, `breakaway`, `backlash` | Running/starting thresholds and lost carriage travel on reversal |
+| `encoder`, `encoder-jump`, `reverse`, `reverse-drive` | Frozen counts, offset discontinuity, reversed encoder, reversed drive |
+| `surface`, `bias`, `noise`, `latency` | Surface datum, bias, nominal noise scale and virtual conversion time |
+| `sensor`, `missing`, `bus`, `freeze-range` | Invalid range, absent sensor, bus failure, or repeated same value in otherwise successful conversions |
+| `pause`, `reset`, close the UART | Missing foreground servicing, controller reset or communication lease loss |
+
+Repeated successful register reads can carry an unresponsive range value. The controller detects the resulting lack of tracking convergence when driven outside the deadband. Omission of the sensor task is separately used in the scripted stale-data test. A failed bus in the plant returns an injected error and does not emulate the electrical I²C bus or AVR Wire interruption.
+
+`test/run-functional.sh` runs eight homing cases, a frozen-range adverse case and the seeded randomized operating cycles before exercising real Python clients through PTYs. The seeded cycles sweep speed scale 0.85–1.00, coast constant 15–28 ms, backlash 0–17 counts, downward speed scale 0.90–1.10, noise scale 0.15–0.45 mm and latency 10–34 ms. The homing sweep also covers 60% and 75% nominal speed. These are bounded sensitivity tests, with further combinations available through the plant controls. The cycle output counts powered ticks and drive-disabled ticks during moves. Those measures establish that the lifecycle tests exercise motion and quiet intervals independently of the broad command fuzzer.

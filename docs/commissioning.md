@@ -6,7 +6,7 @@ All values are in `include/config.hpp`.
 
 | Group | Parameters | Purpose |
 |---|---|---|
-| Safety gates | `COMMISSIONING_COMPLETE`, `*_VERIFIED` | Compile-time evidence gates; all false by default |
+| Safety gates | `COMMISSIONING_COMPLETE`, `*_VERIFIED` | Compile-time evidence gates. Only motor direction is verified in the offline build. |
 | Automatic startup | `AUTO_HOME_ON_STARTUP`, `AUTO_TRACK_ON_STARTUP` | Both false by default; this release requires an explicit tracking start |
 | Direction | `HOME_SEEK_ENCODER_DIRECTION`, `DISTANCE_CHANGE_PER_POSITIVE_MOTION` | Must be measured, never assumed |
 | Limits | `TRAVEL_MIN_COUNTS`, `TRAVEL_MAX_COUNTS` | Normal-motion envelope after home |
@@ -19,23 +19,33 @@ All values are in `include/config.hpp`.
 | Tracking | target, deadband, counts/mm, correction bounds, settle and convergence limits | Step controller |
 | Telemetry | `TELEMETRY_INTERVAL_MS` | 100 ms compatibility cadence |
 
-## Progressive commissioning procedure
+## Next supervised physical session
 
-Use supports that prevent the probe/carriage falling, provide an accessible power disconnect, and keep a person at STOP/power. Begin with automatic startup flags false. Use a protocol 2 client that issues PING throughout motion and while a reference candidate is pending. Opening USB serial can reset the Nano; a reset must be tested with the mechanism clear.
+Start with the checked-in configuration. Explicit HOME is available because motor direction was verified in December. Survey, jog, normal moves and tracking are gated. Keep both startup flags false throughout the session. Assign one operator to the console and a second to the motor power disconnect during powered checks. Support the moving assembly, clear the travel path, and arrange a fixed measurement datum and a PWM/enable probe. Inspect the L298N enable jumper and wiring before powering. Use the disconnect if STOP fails to drop motor drive, movement takes the wrong direction, the carriage approaches an unexpected obstruction, or the motor sounds or heats abnormally.
 
-1. **Mechanical/electrical inspection:** remove overtension, verify free lead-screw/belt motion, alignment, connectors, encoder pull-ups, L298N enable jumper/wiring, supply voltage and current capability. Measure motor voltage under starting load and monitor L298N temperature.
-2. **No-motion boot:** build with every gate and commissioning jog false. Power/reset and reconnect USB several times. Confirm no carriage motion, IDLE or the expected sensor fault, valid STOP, and no automatic restart after CLEAR_FAULT.
-3. **Sensor-only validation:** enable telemetry. Verify the VL6180X at address `0x29`, distance, `86/87/88` ordering, approximately 10 Hz cadence, invalid/out-of-range handling and stationary encoder. Repeat at intended standoff and relevant surfaces; do not reuse the earlier 89 mm noise result as the operating result.
-4. **Short direction jog:** physically center the carriage. Temporarily enable only `COMMISSIONING_JOG_ENABLED`; keep auto flags false. Use very small relative commands in both signs, record physical direction and encoder sign, test STOP during motion, then disable the jog feature.
-5. **PWM characterization:** with conservative travel, test start PWM/duration, run and approach PWM across expected orientation/load. Record failures, voltage and encoder latency. Fix mechanical resistance first; assess a MOSFET H-bridge if L298N voltage loss limits torque.
-6. **Homing direction:** set `HOME_SEEK_ENCODER_DIRECTION` from the measured encoder sign and set `MOTOR_DIRECTION_VERIFIED=true`. Supervise one home. Test STOP during seek and backoff, reverse-motion detection, no-movement behavior and timeout. Require HOME_CANDIDATE with the motor off. Independently verify that the carriage reached the intended reference and backed off safely, then explicitly confirm the sequence. If inspection cannot establish the reference, discard the candidate with STOP. A stationary seek now faults.
-7. **Travel survey:** after homing is verified, use the dedicated survey build described below. Move away from the upper stop in steps no larger than 100 counts, expand the provisional negative envelope only after review, and never contact the opposite stop. Establish final limits with clearance before setting `TRAVEL_LIMITS_VERIFIED=true`.
-8. **Feedback sign:** at a safe mid-travel point, make one small positive encoder move and measure whether VL6180X distance increases or decreases. Set `DISTANCE_CHANGE_PER_POSITIVE_MOTION` to `+1` or `-1`; repeat to confirm and then set `FEEDBACK_DIRECTION_VERIFIED=true`.
-9. **Manual tracking:** set target/deadband from measurements at the actual surface. Start tracking manually. Verify the first correction reduces error, invalid readings stop motion, all corrections stay inside limits, STOP is immediate, and a non-improving sequence faults.
-10. **Endurance and restart:** test orientation/load extremes, cable motion, sensor dropout, encoder disconnect, motor jam, serial disconnect/reconnect, controller reset and repeated home/track cycles. Review logs and temperature.
-11. **Optional startup seek:** keep startup motion disabled through commissioning. After sign-off, assess the optional automatic HOME seek separately if required. It still needs a live client and physical confirmation before the home reference is valid. Re-run reset, USB and power-loss tests. Use explicit START_TRACKING.
+1. Record the git revision, configuration, load, orientation and supply conditions. Identify the Nano USB port before the session. At the bench, with motor power disconnected, build and upload. Replace `PORT` with the actual device path.
 
-Record the exact tested firmware commit and configuration values. Compilation and simulation alone do not establish hardware reliability.
+   ```bash
+   pio run -e nanoatmega328
+   pio run -e nanoatmega328 -t upload --upload-port PORT
+   python3 val/lifter_diagnostics.py PORT --console --events bench.events --csv bench.csv
+   ```
+
+2. Type `status`, `diagnostics` and `monitor`. Expect firmware 2.1.1, Idle, PWM 0 and complete CSV triplets near 10 Hz. Check startup, reset and reconnect with a clear mechanism before allowing motion. Check bridge enable during Nano reset and bootloader startup as well as during Idle. With the motor still isolated, measure the optical face and probe datum and compare ToF at 5, 10, 15, 20, 30 and 50 mm on representative surfaces and angles. Remove the target and record validity, range status and recovery. Abort powered tracking plans if missing targets can masquerade as plausible measurements.
+3. Start a short distance below the upper stop with enough room for at least 20 counts of seek progress. Restore motor power and type `home`. Observe the upward seek, stop, downward backoff and stationary candidate. Verify upper-stop contact independently and measure the retreat. If correct, type `confirm SEQUENCE` using the sequence printed by that HOME. Verify encoder zero, homed flag and PWM 0. If contact or backoff cannot be verified, type `stop` and investigate. A start right against the stop can fault for insufficient initial movement. Reposition with the drive isolated using the approved fixture procedure.
+4. Repeat short HOME cycles over the expected load range with the same physical datum. Record several independent reference and backoff measurements, including variation and settling. The commanded retreat is 320 counts and the software permits up to 40 additional backoff counts. Establish the allowable variation from the probe clearance and measurement uncertainty before signing off. Progress to mid-stroke, then a known near-lower position with measured clearance. Record seek duration and displacement for each start. Confirm only after observation. Abort on timeout, encoder sign disagreement, loss of progress, loss of communication or any obstructed seek. Keep the lower mechanical stop clear.
+5. With physical homing evidence recorded, use the dedicated survey profile below. Start with the narrow envelope and short moves. For each `relative -100` or smaller admitted step, record starting position, `Move completed` count, page 22 cutoff count from `diagnostics`, independent displacement and encoder position after a further dwell. Assess repeatable minimum movement before selecting a tracking correction size. Confirm that final error and observed residual motion fit the provisional 30- and 40-count limits, and stop if the encoder continues moving after completion or any observed clearance is consumed. Perform repeated longer displacement measurements with a common datum in both directions when safe directional motion is available. Calculate counts/mm from settled encoder deltas and use reversals to estimate lost motion. Use mechanical clearance and worst observed coast to define conservative software travel limits.
+6. From a clear position test `stop` during seek and during supervised moves. Measure enable drop and actual stopping distance separately. Test cable loss, reset and power interruption under controlled conditions, and verify that faults or recovery never initiate motion. Check actual I²C lockup recovery with drive isolation or an independent disconnect and suitable test equipment. Record the worst observed stopping distance and abort if the planned travel margins cannot contain it.
+7. Verify distance changes with a measured encoder move and known target geometry. Once the homing, travel, direction and sensor evidence supports it, prepare a reviewed tracking build with `TRAVEL_SURVEY_ENABLED=false`, verified travel limits and feedback sign, and the corresponding gates. Keep startup flags false. With the target and mechanism safely in the operating range, use `standoff 10` if 10 mm was accepted by the bench measurements, then `track`. Observe the first correction and settled probe displacement. Use `hold` or `stop` before changing the fixture. Abort if the first movement increases error, feedback is lost, corrections oscillate, clearance is consumed or the mechanism fails to settle.
+8. After a converging supervised run, test disturbances, target loss, sensor faults during motion, link loss and fault recovery. Verify the bridge actually disables and measure stopping distance. Extend to representative loads, orientations and endurance duration only after checking temperatures, clearances and repeatability.
+
+Use a separate terminal for read-only observation.
+
+```bash
+python3 val/lifter_diagnostics.py --follow bench.events
+```
+
+All physical checks PHY-01 through PHY-19 from the handover remain open at their recorded baseline status. Store the evidence with the tested revision and measured acceptance criteria.
 
 ## Dedicated travel-survey build
 
