@@ -23,6 +23,7 @@ namespace
     unsigned long lastProgressTime = 0;
     unsigned long trackingSettledFrom = 0;
     bool trackingSettling = false;
+    bool trackingHolding = false;
     uint8_t postMoveSamples = 0;
     bool trackingMoveAborted = false;
     unsigned long lastTrackingSample = 0;
@@ -337,7 +338,8 @@ namespace
         }
         const ControlLogic::Correction correction = ControlLogic::trackingCorrection(
             getEncoderPosition(), true, getFilteredDistance(), getTrackingStandoff(),
-            Config::TRACKING_DEADBAND_MM,
+            Config::TRACKING_DEADBAND_MM +
+                (trackingHolding ? Config::TRACKING_HOLD_HYSTERESIS_MM : 0),
             Config::DISTANCE_CHANGE_PER_POSITIVE_MOTION,
             Config::ENCODER_COUNTS_PER_MM,
             Config::TRACKING_MIN_CORRECTION_COUNTS,
@@ -345,6 +347,7 @@ namespace
             Config::TRAVEL_MIN_COUNTS, Config::TRAVEL_MAX_COUNTS);
         if (correction.status == ControlLogic::CorrectionStatus::Hold)
         {
+            trackingHolding = true;
             stopMotor();
             resetTrackingMonitor();
             return;
@@ -365,6 +368,7 @@ namespace
             latchFault(FaultCode::TrackingDiverging);
             return;
         }
+        trackingHolding = false;
         startMove(correction.targetPosition, operationSequence, now, true);
     }
 }
@@ -596,6 +600,7 @@ RequestResult requestStartTracking(uint8_t sequence, unsigned long now)
     trackingSettling = false;
     renewCommunication(now);
     lastTrackingSample = 0;
+    trackingHolding = false;
     trackingMove = false;
     resetTrackingMonitor();
     enterState(LifterState::Tracking);

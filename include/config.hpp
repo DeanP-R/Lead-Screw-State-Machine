@@ -94,6 +94,7 @@ namespace Config
 
     constexpr uint16_t TARGET_STANDOFF_MM = 10;
     constexpr uint16_t TRACKING_DEADBAND_MM = 2;
+    constexpr uint16_t TRACKING_HOLD_HYSTERESIS_MM = 1;
     constexpr uint8_t SENSOR_FILTER_SAMPLES = 5;
     constexpr uint8_t SENSOR_VALID_SAMPLES_REQUIRED = 3;
     constexpr unsigned long SENSOR_SAMPLE_INTERVAL_MS = 100;
