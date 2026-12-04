@@ -1,0 +1,59 @@
+name: Firmware verification
+on:
+  push:
+    branches: [development/offline-commissioning]
+  pull_request:
+    branches: [development/offline-commissioning]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install verification dependencies
+        run: python -m pip install platformio==6.1.18 pyserial==3.5
+      - name: Verify production gates
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          config = Path('include/config.hpp').read_text()
+          gates = (
+              'COMMISSIONING_COMPLETE', 'HOMING_VERIFIED', 'TRAVEL_LIMITS_VERIFIED',
+              'FEEDBACK_DIRECTION_VERIFIED', 'AUTO_HOME_ON_STARTUP', 'AUTO_TRACK_ON_STARTUP',
+              'COMMISSIONING_JOG_ENABLED', 'TRAVEL_SURVEY_ENABLED',
+          )
+          for gate in gates:
+              value = re.search(r'constexpr bool ' + gate + r'\s*=\s*(\w+);', config)
+              if not value or value[1] != 'false':
+                  raise SystemExit(f'Production gate must be false: {gate}')
+          PY
+      - name: Nano build, native tests, plant, PTYs, mutations and sanitizers
+        env:
+          SANITIZERS: '1'
+          PLATFORMIO_SETTING_ENABLE_TELEMETRY: 'no'
+        shell: bash
+        run: bash test/verify.sh 2>&1 | tee firmware-verification.log
+      - name: Record flash and SRAM
+        run: |
+          grep -E '^RAM:|^Flash:' firmware-verification.log > memory-usage.txt
+          cat memory-usage.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload verified production build
+        uses: actions/upload-artifact@v4
+        with:
+          name: nanoatmega328-production-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            .pio/build/nanoatmega328/firmware.hex
+            .pio/build/nanoatmega328/firmware.elf
+            memory-usage.txt
+            firmware-verification.log
