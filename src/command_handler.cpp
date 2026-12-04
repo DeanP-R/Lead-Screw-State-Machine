@@ -101,7 +101,7 @@ void handlePacket(const Packet& packet)
             uint8_t flags = 0;
             if (packet.value == 0)
             {
-                value = 0x020100; // Firmware/protocol 2.1.0, packed as major/minor/patch.
+                value = 0x020101; // Firmware 2.1.1, packed as major/minor/patch.
                 flags = resetCause;
             }
             else if (packet.value == 18)
@@ -121,7 +121,7 @@ void handlePacket(const Packet& packet)
             }
             else if (packet.value >= 15 && packet.value <= 17)
                 value = getCommsCounter(static_cast<uint8_t>(packet.value - 15));
-            else if (packet.value < 1 || packet.value > 14 ||
+            else if (packet.value < 1 || packet.value > 23 ||
                      !readDiagnostic(static_cast<uint8_t>(packet.value), millis(), value, flags))
             {
                 rejectCommand(packet, NackReason::OutOfRange);

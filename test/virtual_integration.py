@@ -93,7 +93,7 @@ def run_tracking(binary, events):
         arguments = [sys.executable, "val/lifter_diagnostics.py", port, "--console",
                      "--events", str(events), "--boot-delay", "0"]
         with process(arguments) as console:
-            console.expect("Firmware 2.1.0")
+            console.expect(r"Firmware 2\.1\.[01]")
             console.expect("Console commands")
             with process([sys.executable, "val/lifter_diagnostics.py", "--follow", str(events)]) as observer:
                 def command(text, response):

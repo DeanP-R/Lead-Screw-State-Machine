@@ -124,6 +124,7 @@ namespace
         fault = code;
         enterState(LifterState::Fault);
         trackingMove = false;
+        moveSettling = false;
         invalidateHome();
         sendPacket(Response::Fault, operationSequence, getEncoderPosition(),
                    static_cast<uint8_t>(code));
@@ -276,7 +277,8 @@ namespace
         lastTelemetry = now;
         const SensorSample& sample = getLatestSensorSample();
         const uint8_t stateFlag = static_cast<uint8_t>(state) & 0x0F;
-        const uint8_t distanceFlags = stateFlag | (sample.valid ? 0x80 : 0x00);
+        const uint8_t distanceFlags = stateFlag | 0x40 | (sample.valid ? 0x80 : 0) |
+            (hasFreshValidDistance(now) ? 0x20 : 0) | (isHomed() ? 0x10 : 0);
         sendPacket(Response::Distance, telemetrySequence,
                    sample.valid ? static_cast<int32_t>(sample.distanceMm) : -1,
                    distanceFlags);
@@ -380,6 +382,7 @@ void initialiseStateMachine(bool sensorInitialised, unsigned long now)
     operationCommand = 0;
     moveTarget = 0;
     moveSettling = false;
+    cutoffPosition = 0;
     observedPosition = getEncoderPosition();
     recentDisplacement = 0;
     transitions = faultOccurrences = 0;
@@ -604,6 +607,7 @@ RequestResult requestStopTracking()
     if (state != LifterState::Tracking) return RequestResult::InvalidState;
     stopMotor();
     trackingMove = false;
+    moveSettling = false;
     enterState(LifterState::Idle);
     return RequestResult::Accepted;
 }
@@ -613,6 +617,7 @@ void requestStop()
     stopMotor();
     cancelHoming();
     trackingMove = false;
+    moveSettling = false;
     if (state != LifterState::Fault) enterState(LifterState::Idle);
 }
 
@@ -672,6 +677,9 @@ bool readDiagnostic(uint8_t page, unsigned long now, int32_t& value, uint8_t& fl
         case 12: value = snapshot.elapsed; flags = snapshot.sequence; break;
         case 13: value = snapshot.sensorAge; flags = snapshot.flags; break;
         case 14: value = snapshot.pwm; flags = snapshot.output; break;
+        case 21: value = Config::ENCODER_COUNTS_PER_MM; flags = 0; break;
+        case 22: value = cutoffPosition; flags = moveSettling ? 1 : 0; break;
+        case 23: value = getTrackingStandoff(); flags = 0; break;
         default: return false;
     }
     return true;

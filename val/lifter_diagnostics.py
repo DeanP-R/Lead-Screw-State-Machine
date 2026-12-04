@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Decode and inspect the lifter's binary UART protocol."""
 import argparse
+import csv
+from datetime import datetime, timezone
 from collections import deque
 from contextlib import nullcontext
 import os
@@ -44,6 +46,7 @@ PAGES = (
     "Fault encoder", "Fault displacement", "Fault target", "Fault elapsed",
     "Fault sample age", "Fault PWM", "CRC failures", "Malformed frames", "Dropped TX frames",
     "Last accepted motion sequence", "Last command value", "Last command result",
+    "Provisional encoder counts/mm", "Last move cutoff encoder", "Target standoff (mm)",
 )
 SNAPSHOT_PAGES = range(9, 15)
 
@@ -188,9 +191,148 @@ class Rejected(ValueError):
     pass
 
 
+CSV_FIELDS = (
+    "timestamp_utc", "elapsed_s", "record", "sample_sequence", "controller_state",
+    "homed", "distance_mm", "distance_valid", "distance_fresh", "encoder_counts",
+    "encoder_mm", "target_standoff_mm", "standoff_error_mm", "sensor_diagnostic_raw",
+    "sensor_diagnostic_flags", "motion_sequence", "event_encoder_counts", "fault_code",
+    "detail",
+)
+
+
+class CsvLog:
+    """Keep file writes off the UART thread, with bounded buffering."""
+    def __init__(self, stream):
+        self.pending = queue.Queue(maxsize=1024)
+        self.started = time.monotonic()
+        self.dropped = 0
+        self.error = None
+        self.worker = threading.Thread(target=self.write, args=(stream,), daemon=True)
+        self.worker.start()
+
+    def write(self, stream):
+        try:
+            writer = csv.DictWriter(stream, CSV_FIELDS)
+            writer.writeheader()
+            while (row := self.pending.get()) is not None:
+                writer.writerow(row)
+                stream.flush()
+        except OSError as error:
+            self.error = error
+
+    def row(self, record, **values):
+        return dict(timestamp_utc=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    elapsed_s=f"{time.monotonic() - self.started:.3f}", record=record, **values)
+
+    def record(self, record, **values):
+        if self.error:
+            return
+        try:
+            if self.dropped:
+                self.pending.put_nowait(self.row("logger_overflow", detail=self.dropped))
+                self.dropped = 0
+            self.pending.put_nowait(self.row(record, **values))
+        except queue.Full:
+            self.dropped += 1
+
+    def close(self):
+        rows = [self.row("logger_overflow", detail=self.dropped)] if self.dropped else []
+        for row in [*rows, None]:
+            while self.worker.is_alive():
+                try:
+                    self.pending.put(row, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+        self.worker.join()
+        if self.error:
+            raise self.error
+
+
+class Telemetry:
+    """Assemble ordered Protocol 2 triplets and report host-side stream gaps."""
+    def __init__(self, record, show):
+        self.record = record
+        self.show = show
+        self.pending = []
+        self.previous = None
+        self.received_at = 0
+        self.activity = None
+        self.stale = False
+        self.enabled = False
+        self.monitor = False
+        self.next_display = 0
+        self.scale = None
+        self.target = None
+
+    def reset(self, enabled, now):
+        self.flush()
+        self.previous = None
+        self.enabled = enabled
+        self.activity = now
+        self.stale = False
+
+    def flush(self):
+        if self.pending:
+            self.record("incomplete", sample_sequence=self.pending[0][1],
+                        detail=f"{len(self.pending)}/3 packets")
+        self.pending.clear()
+
+    def tick(self, now):
+        if self.pending and now - self.received_at >= 0.25:
+            self.flush()
+        if self.enabled and not self.stale and now - self.activity >= 1.0:
+            self.stale = True
+            self.record("stream_stale")
+            if self.monitor:
+                self.show("Telemetry stream stale")
+
+    def feed(self, frame, now):
+        code, sequence, _, _ = frame
+        if code == 0x86:
+            self.flush()
+            self.received_at = now
+            if self.previous is not None and sequence != (self.previous + 1) % 256:
+                self.record("sequence_gap", sample_sequence=sequence,
+                            detail=f"previous {self.previous}")
+            self.previous = sequence
+            self.pending.append(frame)
+            return
+        if (not self.pending or self.pending[0][1] != sequence or
+                code != 0x86 + len(self.pending) or now - self.received_at >= 0.25):
+            self.flush()
+            self.record("orphan_packet", sample_sequence=sequence, detail=f"{code:#04x}")
+            return
+        self.pending.append(frame)
+        if len(self.pending) != 3:
+            return
+        (_, _, distance, flags), (_, _, encoder, state), (_, _, raw, diagnostic_flags) = self.pending
+        self.pending.clear()
+        if self.stale:
+            self.record("stream_resumed")
+            if self.monitor:
+                self.show("Telemetry stream resumed")
+        self.activity = now
+        self.stale = False
+        valid = bool(flags & 0x80)
+        controller_state = state_name(state & 15)
+        self.record("sample", sample_sequence=sequence, controller_state=controller_state,
+                    homed=int(bool(flags & 0x10)) if flags & 0x40 else None,
+                    distance_mm=distance if valid else None, distance_valid=int(valid),
+                    distance_fresh=int(bool(flags & 0x20)) if flags & 0x40 else None,
+                    encoder_counts=encoder, encoder_mm=encoder / self.scale if self.scale else None,
+                    target_standoff_mm=self.target,
+                    standoff_error_mm=self.target - distance if valid and self.target is not None else None,
+                    sensor_diagnostic_raw=raw, sensor_diagnostic_flags=diagnostic_flags)
+        if self.monitor and now >= self.next_display:
+            measurement = f"{distance} mm" if valid else "INVALID"
+            self.show(f"ToF: {measurement} | Encoder: {encoder} counts | State: {controller_state}")
+            self.next_display = now + 0.5
+
+
 class Session:
     """Single UART owner. Polling, requests, and asynchronous events share one parser."""
-    def __init__(self, port, emit=print, keepalive=False):
+    def __init__(self, port, emit=print, keepalive=False, logger=None):
         self.port = port
         self.emit = emit
         self.keepalive = keepalive
@@ -201,9 +343,12 @@ class Session:
         self.next_ping = time.monotonic()
         self.fault_pending = False
         self.page_count = 19
-        self.monitor_enabled = False
-        self.distance_sample = None
-        self.next_monitor = 0.0
+        self.record = logger.record if logger else self.discard_record
+        self.telemetry = Telemetry(self.record, emit)
+
+    @staticmethod
+    def discard_record(record, **values):
+        pass
 
     def next_sequence(self):
         self.sequence = (self.sequence + 1) % 256
@@ -222,39 +367,21 @@ class Session:
         for frame in self.parser.feed(self.port.read(64)):
             command, sequence, value, flags = frame
 
-            if command == 0x86:
-                self.distance_sample = (
-                    sequence, value, flags, time.monotonic()
-                )
-
-            elif command == 0x87:
-                sample = self.distance_sample
-                if (
-                    self.monitor_enabled
-                    and sample is not None
-                    and sample[0] == sequence
-                    and time.monotonic() - sample[3] < 0.25
-                    and time.monotonic() >= self.next_monitor
-                ):
-                    valid = bool(sample[2] & 0x80)
-                    distance = (
-                        f"{sample[1]} mm" if valid else "INVALID"
-                    )
-                    self.emit(
-                        f"ToF: {distance} | "
-                        f"Encoder: {value} counts | "
-                        f"State: {state_name(flags & 0x0F)}"
-                    )
-                    self.next_monitor = time.monotonic() + 0.5
+            if 0x86 <= command <= 0x88:
+                self.telemetry.feed(frame, time.monotonic())
             if command in (0x80, 0x81) and sequence == self.heartbeat and sequence != reserved:
                 continue
             if command in (0x83, 0x84, 0x85, 0x89):
                 self.events.append(frame)
-                self.emit(describe(*frame))
+                message = describe(*frame)
+                self.record("event", motion_sequence=sequence, event_encoder_counts=value,
+                            fault_code=flags if command == 0x85 else None, detail=message)
+                self.emit(message)
             if command == 0x85:
                 self.emit(recovery(flags))
                 self.fault_pending = True
             yield frame
+        self.telemetry.tick(time.monotonic())
 
     def exchange(self, command, value=0, sequence=None, timeout=1.0, announce=True):
         sequence = self.next_sequence() if sequence is None else sequence
@@ -290,7 +417,7 @@ class Session:
         value, flags = self.query(0)
         if value >> 16 != 2:
             raise ValueError(f"Expected Protocol 2, received firmware version {value >> 16}")
-        self.page_count = len(PAGES) if value >= 0x020100 else 19
+        self.page_count = len(PAGES) if value >= 0x020101 else (21 if value >= 0x020100 else 19)
         self.emit(diagnostic(0, value, flags))
         if control_owner:
             _, _, _, state = self.exchange(COMMANDS["status"], announce=False)
@@ -312,6 +439,10 @@ class Session:
         else:
             sequence = self.next_sequence()
         self.exchange(command, value, sequence)
+        if name in ("telemetry-on", "telemetry-off"):
+            self.telemetry.reset(name == "telemetry-on", time.monotonic())
+        elif name == "standoff":
+            self.telemetry.target = value
         return sequence
 
     def terminal(self, sequence, expected, timeout):
@@ -332,13 +463,18 @@ class Session:
         self.fault_pending = False
 
 
-def run(port, console, emit=print, boot_delay=2.0):
+def run(port, console, emit=print, boot_delay=2.0, logger=None):
     time.sleep(boot_delay)
-    session = Session(port, emit, keepalive=console)
+    session = Session(port, emit, keepalive=console, logger=logger)
     session.handshake()
     session.diagnostics(range(1, session.page_count))
     if not console:
         return
+    if session.page_count >= 24:
+        session.telemetry.scale = session.query(21)[0]
+        session.telemetry.target = session.query(23)[0]
+    if logger:
+        session.command("telemetry-on")
     inbox = queue.Queue()
     emit("Console commands: " + ", ".join(COMMANDS) + ", diagnostics, monitor, quit")
     threading.Thread(target=console_reader, args=(inbox,), daemon=True).start()
@@ -355,10 +491,10 @@ def run(port, console, emit=print, boot_delay=2.0):
                 return
             try:
                 if line == "monitor":
-                    session.monitor_enabled = not session.monitor_enabled
-                    if session.monitor_enabled:
-                        session.distance_sample = None
-                        session.command("telemetry-on")
+                    session.telemetry.monitor = not session.telemetry.monitor
+                    if session.telemetry.monitor:
+                        if not session.telemetry.enabled:
+                            session.command("telemetry-on")
                         emit("Live monitor enabled")
                     else:
                         emit("Live monitor disabled")
@@ -384,6 +520,7 @@ def run(port, console, emit=print, boot_delay=2.0):
                 emit(str(error))
     finally:
         session.send(COMMANDS["stop"], session.next_sequence())
+        session.telemetry.flush()
 
 
 def follow(path):
@@ -401,6 +538,7 @@ def main():
     arguments.add_argument("port", nargs="?")
     arguments.add_argument("--console", action="store_true")
     arguments.add_argument("--events", help="Append decoded events for read-only observers")
+    arguments.add_argument("--csv", help="Record telemetry and motion events to a new CSV file")
     arguments.add_argument("--follow", help="Observe another client's events without opening the UART")
     arguments.add_argument("--boot-delay", type=float, default=2.0)
     args = arguments.parse_args()
@@ -410,6 +548,8 @@ def main():
         except KeyboardInterrupt:
             pass
         return
+    if args.csv and not args.console:
+        arguments.error("--csv requires --console")
     if not args.port:
         arguments.error("provide a serial port or --follow")
     try:
@@ -425,7 +565,15 @@ def main():
                 if stream:
                     print(line, file=stream, flush=True)
 
-            run(port, args.console, emit, args.boot_delay)
+            if args.csv:
+                with open(args.csv, "x", encoding="utf-8", newline="") as csv_stream:
+                    logger = CsvLog(csv_stream)
+                    try:
+                        run(port, args.console, emit, args.boot_delay, logger)
+                    finally:
+                        logger.close()
+            else:
+                run(port, args.console, emit, args.boot_delay)
     except KeyboardInterrupt:
         pass
     except (serial.SerialException, OSError, ValueError, TimeoutError) as error:
