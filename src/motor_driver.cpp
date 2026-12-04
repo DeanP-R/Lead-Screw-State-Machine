@@ -12,6 +12,7 @@ namespace
     uint8_t requestedPwm = 0;
     uint8_t appliedPwm = 0;
     unsigned long commandStart = 0;
+    unsigned long commandTimeout = Config::MOTOR_COMMAND_TIMEOUT_MS;
     unsigned long lastRamp = 0;
 
     volatile uint8_t controlBudget = 0;
@@ -88,7 +89,7 @@ void initialiseMotor()
 #endif
 }
 
-void commandMotor(MotorDirection requested, uint8_t runPwm, unsigned long now)
+void commandMotor(MotorDirection requested, uint8_t runPwm, unsigned long now, unsigned long timeout)
 {
     if (requested == MotorDirection::Stopped) { stopMotor(); return; }
     if (runPwm < Config::MOTOR_MIN_PWM) runPwm = Config::MOTOR_MIN_PWM;
@@ -99,6 +100,7 @@ void commandMotor(MotorDirection requested, uint8_t runPwm, unsigned long now)
         applyDirection(requested);
         direction = requested;
         commandStart = now;
+        commandTimeout = timeout;
         lastRamp = now;
         appliedPwm = Config::MOTOR_START_PWM;
     }
@@ -109,7 +111,7 @@ void commandMotor(MotorDirection requested, uint8_t runPwm, unsigned long now)
 void updateMotor(unsigned long now)
 {
     if (direction == MotorDirection::Stopped) return;
-    if (static_cast<uint32_t>(now - commandStart) >= Config::MOTOR_COMMAND_TIMEOUT_MS)
+    if (static_cast<uint32_t>(now - commandStart) >= commandTimeout)
     {
         stopMotor();
         return;

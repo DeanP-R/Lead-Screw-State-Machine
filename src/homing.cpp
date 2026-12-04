@@ -51,7 +51,7 @@ bool startHoming(unsigned long now)
     lastProgressPosition = phaseStartPosition;
     lastProgressTime = now;
     commandMotor(directionForSign(Config::HOME_SEEK_ENCODER_DIRECTION),
-                 Config::MOTOR_HOMING_PWM, now);
+                 Config::MOTOR_HOMING_PWM, now, Config::HOME_SEEK_MOTOR_TIMEOUT_MS);
     return true;
 }
 
@@ -70,7 +70,7 @@ HomingResult updateHoming(unsigned long now)
              (static_cast<int64_t>(position) - lastProgressPosition) * Config::HOME_SEEK_ENCODER_DIRECTION
                  < -Config::HOME_REVERSE_LIMIT_COUNTS))
             return finish(HomingResult::SeekReverseMovement);
-        if (signedTravel > Config::HOME_MAX_SEEK_COUNTS)
+        if (signedTravel >= Config::HOME_MAX_SEEK_COUNTS)
             return finish(HomingResult::SeekTimeout);
         if (signedTravel >= Config::HOME_INITIAL_MOVEMENT_COUNTS &&
             position != lastProgressPosition)

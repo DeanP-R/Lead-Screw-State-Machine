@@ -14,7 +14,7 @@ namespace Config
     // Automatic movement remains inhibited until physical commissioning.
     constexpr bool COMMISSIONING_COMPLETE = false;
     constexpr bool MOTOR_DIRECTION_VERIFIED = true;
-    constexpr bool HOMING_VERIFIED = true;
+    constexpr bool HOMING_VERIFIED = false; // Reverify the revised seek on hardware.
     constexpr bool TRAVEL_LIMITS_VERIFIED = false;
     constexpr bool FEEDBACK_DIRECTION_VERIFIED = false;
     constexpr bool AUTO_HOME_ON_STARTUP = false;
@@ -26,7 +26,7 @@ namespace Config
 
     // Supervised, post-home range survey. Expand the provisional minimum only
     // in reviewed stages; zero is the backed-off home position.
-    constexpr bool TRAVEL_SURVEY_ENABLED = true;
+    constexpr bool TRAVEL_SURVEY_ENABLED = false;
     constexpr long TRAVEL_SURVEY_MIN_COUNTS = -6000;
     constexpr long TRAVEL_SURVEY_MAX_COUNTS = 0;
     constexpr long TRAVEL_SURVEY_MAX_STEP_COUNTS = 500;
@@ -74,14 +74,15 @@ namespace Config
     constexpr unsigned long MOVE_TIMEOUT_MS = 8000;
 
     constexpr long HOME_BACKOFF_COUNTS = 320;
-    constexpr long HOME_MAX_SEEK_COUNTS = 6000;
+    constexpr long HOME_MAX_SEEK_COUNTS = 9000;
     constexpr long HOME_INITIAL_MOVEMENT_COUNTS = 20;
     constexpr long HOME_MIN_PROGRESS_COUNTS = 5;
     constexpr long HOME_REVERSE_LIMIT_COUNTS = 20;
     constexpr unsigned long HOME_REVERSE_GRACE_MS = 150;
     constexpr unsigned long HOME_INITIAL_STALL_MS = 1000;
     constexpr unsigned long HOME_STALL_MS = 500;
-    constexpr unsigned long HOME_SEEK_TIMEOUT_MS = 5000;
+    constexpr unsigned long HOME_SEEK_TIMEOUT_MS = 12000;
+    constexpr unsigned long HOME_SEEK_MOTOR_TIMEOUT_MS = 12250;
     constexpr unsigned long HOME_BACKOFF_TIMEOUT_MS = 2500;
     constexpr unsigned long HOME_SETTLE_MS = 100;
 

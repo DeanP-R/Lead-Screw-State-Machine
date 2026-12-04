@@ -31,7 +31,7 @@ bool isMotorRunning() { return !motorStopped; }
 MotorDirection getMotorDirection() { return MotorDirection::Stopped; }
 void updateMotor(unsigned long) {}
 void finishMotorStartBoost() {}
-void commandMotor(MotorDirection, uint8_t, unsigned long) { motorStopped = false; }
+void commandMotor(MotorDirection, uint8_t, unsigned long, unsigned long) { motorStopped = false; }
 uint8_t getAppliedPwm() { return 0; }
 unsigned long getMotorCommandStartTime() { return 0; }
 void initialiseMotor() {}

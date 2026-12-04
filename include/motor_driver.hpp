@@ -1,11 +1,13 @@
 #pragma once
 
 #include <Arduino.h>
+#include "config.hpp"
 
 enum class MotorDirection : int8_t { Negative = -1, Stopped = 0, Positive = 1 };
 
 void initialiseMotor();
-void commandMotor(MotorDirection direction, uint8_t runPwm, unsigned long now);
+void commandMotor(MotorDirection direction, uint8_t runPwm, unsigned long now,
+                  unsigned long timeout = Config::MOTOR_COMMAND_TIMEOUT_MS);
 void updateMotor(unsigned long now);
 void finishMotorStartBoost();
 void stopMotor();
