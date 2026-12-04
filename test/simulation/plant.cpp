@@ -31,12 +31,34 @@ void loop();
 namespace
 {
     constexpr double upper = 0;
+#ifdef LIFTER_LEGACY_PLANT
     constexpr double lower = -5400;
+    constexpr double speedPerPwm = .004;
+    constexpr double defaultCoastMs = 5;
+    constexpr double defaultBreakaway = 110;
+#else
+    constexpr double lower = -7500;
+    constexpr double speedPerPwm = .925 / 165;
+    constexpr double defaultCoastMs = 22;
+    constexpr double defaultBreakaway = 135;
+#endif
     constexpr double countsPerMillimetre = Config::LIFTER_ENCODER_SCALE;
     struct Plant {
         double position = -700;
         double velocity = 0;
         double motionScale = 1;
+        double negativeScale = 1;
+        double accelerationMs = 12;
+        double coastMs = defaultCoastMs;
+        double minimumPwm = 110;
+        double coastFloor = .008; // Passive friction arrests a nearly stationary carriage.
+        double breakawayPwm = defaultBreakaway;
+        double backlash = 0, slack = 0;
+        int engagedDirection = 0;
+        double biasMm = 0, noiseMm = 0, latencyMs = 18;
+        uint32_t noiseSeed = 0x6180;
+        long encoderJump = 0;
+        bool frozenRange = false;
         double encoderOrigin = 0;
         double surfaceOffset = 10;
         double obstruction = 1; // Above the upper stop means absent.
@@ -48,18 +70,31 @@ namespace
         long encoder() const
         {
             if (encoderFailed) return frozenEncoder;
-            const long count = std::lround(position - encoderOrigin);
+            const long count = std::lround(position - encoderOrigin) + encoderJump;
             return reversed ? -count : count;
         }
 
         void tick()
         {
             const int direction = driveReversed ? a - b : b - a;
-            const double target = stalled || pwm < 110 ? 0 : direction * pwm * 0.004 * motionScale;
-            velocity += (target - velocity) / (pwm ? 12.0 : 5.0);
-            if (stalled) velocity = 0;
+            const double threshold = std::abs(velocity) < .01
+                ? std::max(minimumPwm, breakawayPwm) : minimumPwm;
+            const double target = stalled || pwm < threshold ? 0
+                : direction * pwm * speedPerPwm * motionScale * (direction < 0 ? negativeScale : 1);
+            velocity += (target - velocity) / (target ? accelerationMs : coastMs);
+            if (stalled || (!pwm && std::abs(velocity) < coastFloor)) velocity = 0;
             const double end = obstruction < upper && position <= obstruction ? obstruction : upper;
-            position += velocity;
+            double displacement = velocity;
+            const int motionDirection = velocity > 0 ? 1 : -1;
+            if (std::abs(velocity) > .01 && motionDirection != engagedDirection)
+            {
+                slack = engagedDirection ? backlash : 0;
+                engagedDirection = motionDirection;
+            }
+            const double takenUp = std::min(slack, std::abs(displacement));
+            slack -= takenUp;
+            displacement -= motionDirection * takenUp;
+            position += displacement;
             if (position < lower || position > end)
             {
                 position = std::max(lower, std::min(end, position));
@@ -67,10 +102,21 @@ namespace
             }
         }
 
-        int distance() const
+        int distance(double noise = 0) const
         {
-            return static_cast<int>(std::lround(surfaceOffset +
+            return static_cast<int>(std::lround(surfaceOffset + biasMm + noise +
                 (position + Config::HOME_BACKOFF_COUNTS) / countsPerMillimetre));
+        }
+
+        double sampleNoise()
+        {
+            double sum = 0;
+            for (int i = 0; i < 3; ++i)
+            {
+                noiseSeed = noiseSeed * 1664525U + 1013904223U;
+                sum += 2.0 * (noiseSeed >> 16) / 65535.0 - 1.0;
+            }
+            return sum * noiseMm;
         }
     } plant;
 
@@ -110,11 +156,11 @@ void digitalWrite(uint8_t pin, int value)
     if (pin == Config::MOTOR_B) plant.b = value;
 }
 void analogWrite(uint8_t pin, int value) { if (pin == Config::MOTOR_EN) plant.pwm = value; }
-void initialiseEncoder() { plant.encoderOrigin = plant.position; }
+void initialiseEncoder() { plant.encoderOrigin = plant.position; plant.encoderJump = 0; }
 long getEncoderPosition() { return plant.encoder(); }
 void setEncoderPosition(long position)
 {
-    plant.encoderOrigin = plant.position - (plant.reversed ? -position : position);
+    plant.encoderOrigin = plant.position + plant.encoderJump - (plant.reversed ? -position : position);
 }
 bool consumeEncoderOverflow() { return false; }
 bool zeroEncoderIfAt(long expected)
@@ -155,7 +201,7 @@ uint8_t WirePort::endTransmission()
     if (wireBytes == 3 && reg == VL6180X::SYSRANGE__START)
     {
         conversionStart = clockMs;
-        conversion = plant.distance();
+        if (!plant.frozenRange) conversion = plant.distance(plant.sampleNoise());
         rangeStatus = plant.sensorFailed || conversion < 1 || conversion > 100 ? 7 : 0;
         ready = true;
     }
@@ -170,7 +216,7 @@ int WirePort::read()
         case VL6180X::IDENTIFICATION__MODEL_ID: return 0xB4;
         case VL6180X::SYSTEM__INTERRUPT_CONFIG_GPIO: return 0x24;
         case VL6180X::RESULT__INTERRUPT_STATUS_GPIO:
-            return ready && clockMs - conversionStart >= 18 ? 4 : 0;
+            return ready && clockMs - conversionStart >= plant.latencyMs ? 4 : 0;
         case VL6180X::RESULT__RANGE_STATUS: return rangeStatus << 4;
         case VL6180X::RESULT__RANGE_VAL: return std::max(0, std::min(255, conversion));
         default: return -1;
@@ -203,6 +249,11 @@ namespace
             displacementAtDisable = plant.encoder() - markedEncoder;
             physicalDisplacementAtDisable = plant.position - markedPosition;
         }
+    }
+
+    double bounded(double value, double minimum, double maximum)
+    {
+        return std::max(minimum, std::min(maximum, value));
     }
 
     bool control(const std::string& line)
@@ -280,6 +331,18 @@ namespace
             plant.frozenEncoder = plant.encoder();
             plant.encoderFailed = value != 0;
         }
+        else if (action == "encoder-jump") plant.encoderJump = bounded(value, -1e6, 1e6);
+        else if (action == "coast") plant.coastMs = bounded(value, 1., 300.);
+        else if (action == "coast-floor") plant.coastFloor = bounded(value, 0., .1);
+        else if (action == "accel") plant.accelerationMs = bounded(value, 1., 300.);
+        else if (action == "breakaway") plant.breakawayPwm = bounded(value, 0., 255.);
+        else if (action == "minimum-pwm") plant.minimumPwm = bounded(value, 0., 255.);
+        else if (action == "backlash") plant.backlash = bounded(value, 0., 200.);
+        else if (action == "negative-scale") plant.negativeScale = bounded(value, .1, 2.);
+        else if (action == "bias") plant.biasMm = bounded(value, -100., 100.);
+        else if (action == "noise") plant.noiseMm = bounded(value, 0., 20.);
+        else if (action == "latency") plant.latencyMs = bounded(value, 0., 1000.);
+        else if (action == "freeze-range") plant.frozenRange = value != 0;
         else if (action == "surface") plant.surfaceOffset = value;
         else if (action == "pace") plant.motionScale = std::max(0., std::min(1., value));
         std::cout << "plant " << clockMs << ' ' << plant.position << ' ' << plant.velocity
@@ -319,6 +382,7 @@ namespace
         uint32_t lastPing = 0;
         std::deque<std::string> history;
         std::deque<Packet> responses;
+        unsigned poweredHoming = 0, poweredMoving = 0, poweredTracking = 0, quietMoving = 0;
 
         void log(const std::string& event)
         {
@@ -358,6 +422,11 @@ namespace
                 send(Command::Ping, pingId);
             }
             advance();
+            const auto state = getLifterState();
+            poweredHoming += plant.pwm && state == LifterState::Homing;
+            poweredMoving += plant.pwm && state == LifterState::Moving;
+            poweredTracking += plant.pwm && state == LifterState::Tracking;
+            quietMoving += !plant.pwm && state == LifterState::Moving;
             while (tx.size() >= Protocol::PacketLength)
             {
                 uint8_t frame[Protocol::PacketLength];
@@ -384,7 +453,7 @@ namespace
                     }
                     if (type != Response::Fault && it->command == static_cast<uint8_t>(Response::Fault))
                         require(false, "unexpected fault frame");
-                    if (it->sequence == id && it->command == static_cast<uint8_t>(Response::Nack))
+                    if (type != Response::Nack && it->sequence == id && it->command == static_cast<uint8_t>(Response::Nack))
                         require(false, "command rejected");
                 }
                 tick();
@@ -404,10 +473,82 @@ namespace
             send(Command::MoveAbsolute, id, target);
             expect(Response::Ack, id, 20);
             const Packet complete = expect(Response::MoveComplete, id, 5000);
-            require(std::abs(complete.value - target) <= Config::MOVE_TOLERANCE_COUNTS, "move target");
+            require(std::abs(complete.value - target) <= 30, "move target");
             wait(40);
             require(!plant.pwm && isHomed() && getLifterState() == LifterState::Idle, "move did not settle");
-            require(std::abs(plant.encoder() - target) <= Config::MOVE_TOLERANCE_COUNTS, "coast outside tolerance");
+            require(std::abs(plant.encoder() - complete.value) <= 1, "coast outside tolerance");
+        }
+
+        void homingSweep()
+        {
+            struct Case { double start, pace, obstruction; uint8_t fault; };
+            const Case cases[] = {
+                {-5, 1, 1, 2}, {-40, 1, 1, 0}, {-700, 1, 1, 0},
+                {-3700, 1, 1, 0}, {-7490, 1, 1, 0}, {-7490, .75, 1, 0},
+                {-7490, .60, 1, 4}, {-1200, 1, -450, 0},
+            };
+            for (const auto& scenario : cases)
+            {
+                plant = Plant();
+                plant.position = scenario.start;
+                plant.motionScale = scenario.pace;
+                plant.obstruction = scenario.obstruction;
+                setup();
+                responses.clear();
+                const uint8_t id = ++sequence;
+                const uint32_t started = clockMs;
+                send(Command::Home, id);
+                expect(Response::Ack, id, 20);
+                if (scenario.fault)
+                    require(expect(Response::Fault, id, 12100).flags == scenario.fault, "wrong homing fault");
+                else
+                {
+                    expect(Response::HomeCandidate, id, 13000);
+                    const double stop = std::min(0.0, scenario.obstruction);
+                    require(plant.position <= stop - 315 && plant.position >= stop - 355,
+                            "backoff exceeded model acceptance band");
+                    if (scenario.obstruction > 0)
+                    {
+                        send(Command::ConfirmHome, id + 1);
+                        expect(Response::Nack, id + 1, 20);
+                        require(!isHomed(), "wrong confirmation homed");
+                        send(Command::ConfirmHome, id);
+                        expect(Response::HomeComplete, id, 20);
+                        require(isHomed() && plant.encoder() == 0, "confirmation failed");
+                    }
+                }
+                require(!plant.pwm, "homing output remained enabled");
+                if (scenario.fault || scenario.obstruction < 0)
+                    require(!isHomed(), "implicit homing");
+                std::cout << "Homing sweep: start " << scenario.start << ", pace " << scenario.pace
+                          << ", obstruction " << scenario.obstruction << ", fault " << int(scenario.fault)
+                          << ", duration " << clockMs - started << " ms\n";
+            }
+        }
+
+        void adverseTracking()
+        {
+            plant.surfaceOffset = 16;
+            plant.biasMm = 1;
+            plant.noiseMm = 0.8;
+            plant.latencyMs = 40;
+            plant.backlash = 20;
+            plant.negativeScale = .85;
+            setup();
+            send(Command::Home, 1);
+            expect(Response::HomeCandidate, 1, 3000);
+            send(Command::ConfirmHome, 1);
+            expect(Response::HomeComplete, 1, 20);
+            wait(600);
+            // An apparently valid but unresponsive stream cannot be identified by freshness.
+            plant.frozenRange = true;
+            send(Command::StartTracking, 2);
+            expect(Response::Ack, 2, 20);
+            require(expect(Response::Fault, 2, 9000).flags == 0x32, "wrong non-convergence fault");
+            require(poweredTracking > 500 && !plant.pwm && !isHomed(),
+                    "frozen range did not exercise powered tracking and fault");
+            std::cout << "Frozen range: bounded non-convergence after " << poweredTracking
+                      << " powered ticks\n";
         }
 
         void run(unsigned cycles, bool progress)
@@ -420,6 +561,12 @@ namespace
             {
                 responses.clear();
                 seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+                plant.motionScale = .85 + (seed % 16) * .01;
+                plant.coastMs = 15 + (seed >> 4) % 14;
+                plant.backlash = (seed >> 8) % 18;
+                plant.negativeScale = .9 + ((seed >> 12) % 21) * .01;
+                plant.noiseMm = .15 + ((seed >> 18) % 7) * .05;
+                plant.latencyMs = 10 + (seed >> 22) % 25;
                 const uint8_t home = ++sequence;
                 send(Command::Home, home);
                 expect(Response::Ack, home, 20);
@@ -438,9 +585,9 @@ namespace
                 send(Command::GetDiagnostic, 248, 18);
                 const Packet ordering = expect(Response::Diagnostic, 248, 20);
                 require(ordering.flags == 1 && ordering.value == track, "tracking sequence not committed");
-                wait(2400);
+                wait(6500);
                 require(getLifterState() == LifterState::Tracking && !plant.pwm &&
-                        std::abs(plant.distance() - 10) <= Config::TRACKING_DEADBAND_MM,
+                        std::abs(plant.distance() - 10) <= 3,
                         "tracking did not converge");
                 if (cycle % 7 == 0)
                 {
@@ -468,6 +615,11 @@ namespace
                               << unexpectedEnables << " unexpected enable ticks · "
                               << unexpectedTransitions << " disallowed transitions" << std::endl;
             }
+            require(poweredHoming && poweredMoving && poweredTracking && quietMoving,
+                    "powered states and quiet movement did not all run");
+            std::cout << "Powered ticks (homing/moving/tracking): " << poweredHoming << '/'
+                      << poweredMoving << '/' << poweredTracking << "; moving without PWM: "
+                      << quietMoving << " ticks\n";
             require(!unexpectedEnables && !unexpectedTransitions, "plant state/output invariant failed");
             int32_t faults = 0;
             uint8_t flags = 0;
@@ -493,6 +645,16 @@ namespace
 int main(int argc, char** argv)
 {
 #ifndef BASELINE_FIRMWARE
+    if (argc == 2 && std::strcmp(argv[1], "--homing-sweep") == 0)
+    {
+        Experiment().homingSweep();
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--adverse-tracking") == 0)
+    {
+        Experiment().adverseTracking();
+        return 0;
+    }
     if ((argc == 3 || argc == 4) && std::strcmp(argv[1], "--cycles") == 0)
     {
         if (argc == 4 && std::strcmp(argv[3], "--progress") != 0) return 2;

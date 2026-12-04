@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end UART integration using Linux PTYs and actual standalone clients."""
+import csv
 from contextlib import contextmanager, redirect_stdout
 import importlib.util
 import io
@@ -89,8 +90,10 @@ def one_shot(port, tool, *args, input=None, expected=0):
 
 
 def run_tracking(binary, events):
+    csv_path = events.with_suffix(".csv")
     with plant(binary) as (port, control):
         arguments = [sys.executable, "val/lifter_diagnostics.py", port, "--console",
+                     "--csv", str(csv_path),
                      "--events", str(events), "--boot-delay", "0"]
         with process(arguments) as console:
             console.expect(r"Firmware 2\.1\.[01]")
@@ -117,7 +120,7 @@ def run_tracking(binary, events):
                 control("surface 16")
                 time.sleep(0.22)
                 command("track", "Acknowledged")
-                time.sleep(1.15)
+                time.sleep(1.65)
                 status = control("status")
                 assert status[-2:] == (3, 1) and abs(status[-3] - 10) <= 2, status
                 command("stop", "Acknowledged")
@@ -197,6 +200,15 @@ def run_tracking(binary, events):
         assert "Home reference required" in output
 
 
+    with csv_path.open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    samples = [row for row in rows if row["record"] == "sample"]
+    assert len(samples) >= 20
+    assert any(row["homed"] == "1" and row["distance_fresh"] == "1" for row in samples)
+    assert any(row["record"] == "event" and row["fault_code"] == "32" for row in rows)
+    assert any(row["record"] == "event" and "Move completed" in row["detail"] for row in rows)
+
+
 def early_reconnect(binary):
     with plant(binary) as (port, control):
         with serial.Serial(port, 115200, timeout=.02, exclusive=True) as uart:
@@ -234,7 +246,7 @@ def run_other_profiles(survey, jog, default):
             for value in (85, -85):
                 sequence = session.command("relative", value)
                 result = session.terminal(sequence, 0x84, 2)
-                assert abs(result[2] - value) <= 5
+                assert abs(result[2] - value) <= 30
             assert abs(control("status")[1] - initial) <= 8
             assert control("status")[-2:] == (0, 0)
     with plant(default) as (port, _):
@@ -305,6 +317,7 @@ def telemetry_contract(binary):
     with plant(binary) as (port, control):
         with serial.Serial(port, 115200, timeout=.02) as uart:
             session = Session(uart)
+            control("sensor 1")
             session.command("telemetry-on")
             telemetry = []
             deadline = time.monotonic() + 2
@@ -318,7 +331,11 @@ def telemetry_contract(binary):
             assert (telemetry[0][1] + 1) % 256 == telemetry[3][1]
             assert telemetry[0][2] == -1 and not telemetry[0][3] & 0x80
             session.command("telemetry-off")
-            assert not control("status")[-1]
+            deadline = time.monotonic() + .35
+            after_disable = []
+            while time.monotonic() < deadline:
+                after_disable.extend(f for f in session.poll() if 0x86 <= f[0] <= 0x88)
+            assert not after_disable, after_disable
 
 
 def main():

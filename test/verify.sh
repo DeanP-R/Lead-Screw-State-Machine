@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 pio run -e nanoatmega328
+bash test/check-avr-cutoff.sh
 if [[ -z ${UNITY_SRC:-} && -f .pio/libdeps/native/Unity/src/unity.c ]]; then
     UNITY_SRC=.pio/libdeps/native/Unity/src
 fi
@@ -19,6 +20,7 @@ fi
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p 'test_*.py' -v
 bash test/run-simulation.sh
 bash test/run-functional.sh
+bash test/run-mutations.sh
 if [[ ${SANITIZERS:-0} == 1 ]]; then
     ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0} \
         SANITIZE_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie' \

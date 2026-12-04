@@ -543,6 +543,31 @@ int main(int argc, char** argv)
         setEncoderPosition(25);
         tick(50); tick(550); tick(650); tick(1150);
         expectFault(FaultCode::HomingBackoffNoMovement);
+    } else if (!std::strcmp(test, "telemetry-off")) {
+        queue(Command::EnableTelemetry, 1);
+        tick(1);
+        assert(readResponse().command == static_cast<uint8_t>(Response::Ack));
+        tick(150);
+        assert(readResponse().command == static_cast<uint8_t>(Response::Distance));
+        assert(readResponse().command == static_cast<uint8_t>(Response::Encoder));
+        assert(readResponse().command == static_cast<uint8_t>(Response::SensorDiagnostic));
+        queue(Command::DisableTelemetry, 2);
+        tick(160);
+        assert(readResponse().command == static_cast<uint8_t>(Response::Ack));
+        tick(500);
+        assert(tx.empty() && pwm == 0);
+    } else if (!std::strcmp(test, "crc-coverage")) {
+        for (size_t index = 1; index <= 8; ++index) {
+            for (uint8_t bit = 0; bit < 8; ++bit) {
+                queue(Command::Home, 1);
+                rx[index] ^= 1U << bit;
+                tick(now + 10);
+                const Packet reply = readResponse();
+                assert(reply.command == static_cast<uint8_t>(Response::Nack));
+                assert(reply.flags == static_cast<uint8_t>(NackReason::BadCrc));
+                assert(pwm == 0 && getLifterState() == LifterState::Idle);
+            }
+        }
     } else if (!std::strcmp(test, "serial")) {
         queue(Command::Home, 100);
         rx[8] ^= 1;

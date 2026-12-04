@@ -7,13 +7,13 @@ revision=${3:-}
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 source_dir=src
-mode=-DUNIT_TEST
+mode=(-DUNIT_TEST)
 if [[ $profile == original-* ]]; then
     mkdir "$build/original"
     git archive 4621f8c | tar -x -C "$build/original"
     cp "$build/original/include/"*.hpp "$build/"
     source_dir="$build/original/src"
-    mode=-DBASELINE_FIRMWARE
+    mode=(-DBASELINE_FIRMWARE)
     profile=${profile#original-}
 elif [[ -n $revision ]]; then
     mkdir "$build/revision"
@@ -36,10 +36,10 @@ case "$profile" in
     *) exit 2 ;;
 esac
 if rg -q 'ENCODER_COUNTS_PER_MM' "$build/config.hpp"; then
-    mode="$mode -DLIFTER_ENCODER_SCALE=ENCODER_COUNTS_PER_MM"
+    mode+=(-DLIFTER_ENCODER_SCALE=ENCODER_COUNTS_PER_MM)
 else
-    mode="$mode -DLIFTER_ENCODER_SCALE=TRACKING_COUNTS_PER_MM"
+    mode+=(-DLIFTER_ENCODER_SCALE=TRACKING_COUNTS_PER_MM -DLIFTER_LEGACY_PLANT)
 fi
-"${CXX:-c++}" -std=c++11 "$mode" -O2 -Wall -Wextra -Werror ${SANITIZE_FLAGS:-} \
+"${CXX:-c++}" -std=c++11 "${mode[@]}" -O2 -Wall -Wextra -Werror ${SANITIZE_FLAGS:-} \
     -I test/simulation -I "$build" "$source_dir"/{main,comms,protocol,command_handler,control_logic,state_machine,motor_driver,homing,tracking,distance_sensor}.cpp \
     test/simulation/plant.cpp -o "$output"
