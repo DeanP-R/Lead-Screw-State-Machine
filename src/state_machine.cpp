@@ -23,6 +23,8 @@ namespace
     unsigned long lastProgressTime = 0;
     unsigned long trackingSettledFrom = 0;
     bool trackingSettling = false;
+    uint8_t postMoveSamples = 0;
+    bool trackingMoveAborted = false;
     unsigned long lastTrackingSample = 0;
     long moveTarget = 0;
     long lastProgressPosition = 0;
@@ -145,6 +147,7 @@ namespace
                    bool fromTracking, MotionMode mode = MotionMode::Normal)
     {
         moveSettling = false;
+        trackingMoveAborted = false;
         moveTarget = target;
         operationSequence = sequence;
         operationStart = now;
@@ -159,6 +162,14 @@ namespace
         const bool nearTarget = absoluteLong(static_cast<int64_t>(target) -
                                              lastProgressPosition) <= Config::MOVE_DECEL_WINDOW_COUNTS;
         commandMotor(direction, nearTarget ? Config::MOTOR_APPROACH_PWM : Config::MOTOR_RUN_PWM, now);
+    }
+
+    void beginMoveSettling(unsigned long now, long position)
+    {
+        stopMotor();
+        moveSettling = true;
+        outputDisabledAt = lastProgressTime = now;
+        cutoffPosition = lastProgressPosition = position;
     }
 
     bool updateMove(unsigned long now)
@@ -199,7 +210,8 @@ namespace
             }
             if (static_cast<uint32_t>(now - lastProgressTime) < Config::MOVE_QUIET_MS)
                 return false;
-            if (absoluteLong(static_cast<int64_t>(moveTarget) - position) >
+            if (!trackingMoveAborted &&
+                absoluteLong(static_cast<int64_t>(moveTarget) - position) >
                     Config::MOVE_SETTLED_TOLERANCE_COUNTS)
             {
                 latchFault(FaultCode::MoveSettling);
@@ -238,10 +250,7 @@ namespace
             (getMotorDirection() == MotorDirection::Negative && remaining > 0);
         if (reached)
         {
-            stopMotor();
-            moveSettling = true;
-            outputDisabledAt = lastProgressTime = now;
-            cutoffPosition = lastProgressPosition = position;
+            beginMoveSettling(now, position);
             return false;
         }
         if (!isMotorRunning())
@@ -284,45 +293,51 @@ namespace
             latchFault(FaultCode::TravelLimit);
             return;
         }
-        if (!hasFreshValidDistance(now))
+        const bool usable = hasFreshValidDistance(now);
+        if (!usable)
         {
             if (static_cast<uint32_t>(now - lastUsableDistance) >= Config::SENSOR_TIMEOUT_MS)
-                latchFault(FaultCode::SensorTimeout);
-            else
             {
-                if (trackingMove)
-                {
-                    trackingSettledFrom = now;
-                    trackingSettling = true;
-                }
-                stopMotor();
-                trackingMove = false;
+                latchFault(FaultCode::SensorTimeout);
+                return;
             }
-            return;
+            postMoveSamples = 0;
+            if (trackingMove && !moveSettling)
+            {
+                trackingMoveAborted = true;
+                beginMoveSettling(now, getEncoderPosition());
+            }
         }
-        lastUsableDistance = getLastValidDistanceTime();
+        else lastUsableDistance = getLastValidDistanceTime();
+
         if (trackingMove)
         {
-            if (updateMove(now) && state != LifterState::Fault)
+            if (updateMove(now))
             {
                 trackingMove = false;
                 trackingSettledFrom = now;
                 trackingSettling = true;
+                postMoveSamples = 0;
             }
             return;
         }
+        if (!usable) return;
         const SensorSample& sample = getLatestSensorSample();
-        if (trackingSettling && static_cast<uint32_t>(sample.timestamp - trackingSettledFrom) >
-            static_cast<uint32_t>(now - trackingSettledFrom)) return;
-        if ((trackingSettling && static_cast<uint32_t>(sample.timestamp - trackingSettledFrom) <
-            Config::TRACKING_SETTLE_MS) || sample.timestamp == lastTrackingSample) return;
-        trackingSettling = false;
+        if (sample.timestamp == lastTrackingSample) return;
         lastTrackingSample = sample.timestamp;
+        if (trackingSettling)
+        {
+            const uint32_t sampleOffset = static_cast<uint32_t>(sample.timestamp - trackingSettledFrom);
+            if (sampleOffset > static_cast<uint32_t>(now - trackingSettledFrom) ||
+                sampleOffset < Config::TRACKING_SETTLE_MS ||
+                ++postMoveSamples < Config::SENSOR_FILTER_SAMPLES) return;
+            trackingSettling = false;
+        }
         const ControlLogic::Correction correction = ControlLogic::trackingCorrection(
             getEncoderPosition(), true, getFilteredDistance(), getTrackingStandoff(),
             Config::TRACKING_DEADBAND_MM,
             Config::DISTANCE_CHANGE_PER_POSITIVE_MOTION,
-            Config::TRACKING_COUNTS_PER_MM,
+            Config::ENCODER_COUNTS_PER_MM,
             Config::TRACKING_MIN_CORRECTION_COUNTS,
             Config::TRACKING_MAX_CORRECTION_COUNTS,
             Config::TRAVEL_MIN_COUNTS, Config::TRAVEL_MAX_COUNTS);
@@ -332,7 +347,10 @@ namespace
             resetTrackingMonitor();
             return;
         }
-        if (correction.status == ControlLogic::CorrectionStatus::AtLimit)
+        if (correction.status == ControlLogic::CorrectionStatus::AtLimit ||
+            (correction.status == ControlLogic::CorrectionStatus::Move &&
+             absoluteLong(static_cast<int64_t>(correction.targetPosition) - getEncoderPosition()) <
+                 Config::TRACKING_MIN_CORRECTION_COUNTS))
         {
             latchFault(FaultCode::TrackingAtLimit);
             return;

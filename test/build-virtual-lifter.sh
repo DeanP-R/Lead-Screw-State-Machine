@@ -35,6 +35,11 @@ case "$profile" in
     default) ;;
     *) exit 2 ;;
 esac
+if rg -q 'ENCODER_COUNTS_PER_MM' "$build/config.hpp"; then
+    mode="$mode -DLIFTER_ENCODER_SCALE=ENCODER_COUNTS_PER_MM"
+else
+    mode="$mode -DLIFTER_ENCODER_SCALE=TRACKING_COUNTS_PER_MM"
+fi
 "${CXX:-c++}" -std=c++11 "$mode" -O2 -Wall -Wextra -Werror ${SANITIZE_FLAGS:-} \
     -I test/simulation -I "$build" "$source_dir"/{main,comms,protocol,command_handler,control_logic,state_machine,motor_driver,homing,tracking,distance_sensor}.cpp \
     test/simulation/plant.cpp -o "$output"

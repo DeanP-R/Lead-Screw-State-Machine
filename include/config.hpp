@@ -110,17 +110,18 @@ namespace Config
     static_assert(HOME_SEEK_ENCODER_DIRECTION == 1 || HOME_SEEK_ENCODER_DIRECTION == -1,
                   "Invalid home direction");
     constexpr uint8_t SENSOR_I2C_ADDRESS = 0x29;
-    constexpr long TRACKING_COUNTS_PER_MM = 356;
-    constexpr long TRACKING_MIN_CORRECTION_COUNTS = 5;
-    constexpr long TRACKING_MAX_CORRECTION_COUNTS = 40;
+    // Provisional estimate from the extended survey, pending calibration.
+    constexpr long ENCODER_COUNTS_PER_MM = 100;
+    constexpr long TRACKING_MIN_CORRECTION_COUNTS = 80;
+    constexpr long TRACKING_MAX_CORRECTION_COUNTS = 150;
     constexpr unsigned long TRACKING_SETTLE_MS = 150;
     constexpr uint8_t TRACKING_MAX_NON_IMPROVING_CORRECTIONS = 8;
-    constexpr uint16_t TRACKING_MIN_IMPROVEMENT_MM = 1;
+    constexpr uint16_t TRACKING_MIN_IMPROVEMENT_MM = 2;
 
     static_assert(MOVE_MIN_PROGRESS_COUNTS > 0 && HOME_MIN_PROGRESS_COUNTS > 0 &&
                   TRACKING_MIN_CORRECTION_COUNTS > 0 &&
                   TRACKING_MAX_CORRECTION_COUNTS >= TRACKING_MIN_CORRECTION_COUNTS &&
-                  TRACKING_COUNTS_PER_MM > 0, "Invalid motion thresholds");
+                  ENCODER_COUNTS_PER_MM > 0, "Invalid motion thresholds");
 
     constexpr unsigned long TELEMETRY_INTERVAL_MS = 100;
 

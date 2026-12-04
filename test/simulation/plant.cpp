@@ -32,7 +32,7 @@ namespace
 {
     constexpr double upper = 0;
     constexpr double lower = -5400;
-    constexpr double countsPerMillimetre = Config::TRACKING_COUNTS_PER_MM;
+    constexpr double countsPerMillimetre = Config::LIFTER_ENCODER_SCALE;
     struct Plant {
         double position = -700;
         double velocity = 0;

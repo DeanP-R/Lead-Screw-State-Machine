@@ -301,7 +301,8 @@ int main(int argc, char** argv)
         badRange = true;
         tick(now + 100);
         assert(pwm == 0 && isHomed());
-        tick(now + 899);
+        tick(now + 100);
+        tick(now + 799);
         assert(getLifterState() == LifterState::Tracking);
         tick(now + 1);
         expectFault(FaultCode::SensorTimeout);
@@ -382,6 +383,11 @@ int main(int argc, char** argv)
         tick(now + 100); tick(now + 100);
         assert(pwm == 0 && !hasFreshValidDistance(now));
         tick(now + 100);
+        assert(pwm == 0 && hasFreshValidDistance(now));
+        for (unsigned i = 0; i < 8 && !pwm; ++i) {
+            renewCommunication(now);
+            tick(now + 100);
+        }
         assert(pwm > 0 && hasFreshValidDistance(now));
     } else if (!std::strcmp(test, "cutoff")) {
         setEncoderPosition(-100);
