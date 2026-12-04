@@ -1,0 +1,9 @@
+# Offline commissioning baseline
+
+The source baseline is GitHub commit `822100407655eab70a8234e07f3c245b1f1b6672`. The original local branch was at `30cac8e`. Development started on a separate branch after fetching and confirming the remote SHA.
+
+The committed pin assignments are D9, D4, D7, D3 and D6 for enable, direction A/B and encoder A/B respectively. Hardware Wire uses the Nano's A4/A5 pins. The serial link is 115200 baud and Protocol 2 firmware reports 2.1.0. The report's numerical configuration matches the committed constants apart from tracking conversion, which is 356 counts/mm. The actual `11d02ea` subject is “Report live state transitions in the diagnostic console”. The main safety changes are in earlier commits including `c51a49a`. Fault ID 0x04 is seek timeout or envelope, while the packet sequence identifies the operation.
+
+Production build used 15,344 bytes of flash and 625 bytes of static SRAM with no compiler warnings. The original test profiles fail to compile configured tracking because commissioning and the travel survey are mutually exclusive. Six Python tests and 17 survey-profile scenarios passed independently. The native tests initially reported 7/9 because two assertions expected the earlier factory gates. The harness changes make profiles explicit and leave production gates to the production configuration.
+
+The previous seek ends at 5 s despite a provisional 8.1 s full-stroke estimate, and the independent motor command deadline at 8 s would defeat a seek-only extension. Completion is emitted at the first crossing of the target or its tolerance band. Tracking compares consecutive errors and immediately replaces its baseline even on a non-improving correction. Its single post-move delay can admit a median containing samples from before the move ended. Hardware protections and mechanical performance require separate evidence.

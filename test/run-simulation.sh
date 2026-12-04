@@ -11,6 +11,7 @@ for profile in survey tracking jog; do
         sed -i '/constexpr bool TRAVEL_SURVEY_ENABLED/s/false/true/' "$build/config.hpp"
         scenarios=(wire stationary-home reverse survey sensor-startup cutoff communication lost-home encoder bounds rollover obstruction backoff serial invalid-state stop-reset-survey lost-survey fuzz)
     elif [[ $profile == tracking ]]; then
+        sed -i '/constexpr bool TRAVEL_SURVEY_ENABLED/s/true/false/' "$build/config.hpp"
         sed -i -e '/constexpr bool \(COMMISSIONING_COMPLETE\|TRAVEL_LIMITS_VERIFIED\|FEEDBACK_DIRECTION_VERIFIED\)/s/false/true/' -e '/DISTANCE_CHANGE_PER_POSITIVE_MOTION = 0/s/= 0/= 1/' "$build/config.hpp"
         scenarios=(tracking sensor-io tracking-invalid-start stale lost-tracking stop-reset-tracking fuzz)
     else

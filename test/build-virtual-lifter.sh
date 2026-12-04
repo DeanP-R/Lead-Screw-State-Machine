@@ -25,11 +25,13 @@ else
 fi
 case "$profile" in
     tracking)
+        sed -i '/constexpr bool TRAVEL_SURVEY_ENABLED/s/true/false/' "$build/config.hpp"
         sed -i -e '/constexpr bool \(MOTOR_DIRECTION_VERIFIED\|HOMING_VERIFIED\|COMMISSIONING_COMPLETE\|TRAVEL_LIMITS_VERIFIED\|FEEDBACK_DIRECTION_VERIFIED\)/s/false/true/' \
             -e '/DISTANCE_CHANGE_PER_POSITIVE_MOTION = 0/s/= 0/= 1/' "$build/config.hpp"
         ;;
     survey) sed -i '/constexpr bool \(MOTOR_DIRECTION_VERIFIED\|HOMING_VERIFIED\|TRAVEL_SURVEY_ENABLED\)/s/false/true/' "$build/config.hpp" ;;
     jog) sed -i '/constexpr bool COMMISSIONING_JOG_ENABLED/s/false/true/' "$build/config.hpp" ;;
+    inhibited) sed -i '/constexpr bool MOTOR_DIRECTION_VERIFIED/s/true/false/' "$build/config.hpp" ;;
     default) ;;
     *) exit 2 ;;
 esac

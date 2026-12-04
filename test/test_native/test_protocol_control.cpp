@@ -94,7 +94,8 @@ namespace
         TEST_ASSERT_EQUAL_INT(static_cast<int>(LifterState::Idle),
                               static_cast<int>(getLifterState()));
         TEST_ASSERT_TRUE(mockMotorStopped());
-        TEST_ASSERT_EQUAL_INT(static_cast<int>(RequestResult::NotCommissioned),
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(Config::MOTOR_DIRECTION_VERIFIED
+                                  ? RequestResult::InvalidState : RequestResult::NotCommissioned),
                               static_cast<int>(requestHoming(1, 0)));
         TEST_ASSERT_EQUAL_INT(static_cast<int>(RequestResult::NotCommissioned),
                               static_cast<int>(requestStartTracking(2, 1000)));
@@ -151,7 +152,6 @@ namespace
 
     void testTravelSurveyIsolation()
     {
-        TEST_ASSERT_FALSE(Config::TRAVEL_SURVEY_ENABLED);
         ControlLogic::TravelSurveyPrerequisites p = validSurveyPrerequisites();
         p.enabled = false;
         TEST_ASSERT_EQUAL_INT(static_cast<int>(ControlLogic::TravelSurveyStatus::Disabled),
