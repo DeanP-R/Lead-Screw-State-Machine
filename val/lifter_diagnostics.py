@@ -22,7 +22,8 @@ FAULTS = {
     0x23: "Motor command expired", 0x24: "Move progressed in the wrong direction",
     0x25: "Timer 2 disabled the PWM output after control-loop servicing stopped",
     0x26: "Communication lease expired", 0x27: "Invalid controller state",
-    0x28: "Encoder discontinuity or counter saturation", 0x30: "Fresh distance stream lost",
+    0x28: "Encoder discontinuity or counter saturation",
+    0x29: "Movement failed to settle within its bounds", 0x30: "Fresh distance stream lost",
     0x31: "Tracking needs motion beyond its software limit",
     0x32: "Tracking corrections failed to converge",
 }

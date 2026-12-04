@@ -68,6 +68,11 @@ namespace Config
     constexpr unsigned long MOTOR_COMMAND_TIMEOUT_MS = 8000;
 
     constexpr long MOVE_TOLERANCE_COUNTS = 5;
+    // OFF-line bounds for coasting moves, pending physical characterization.
+    constexpr long MOVE_SETTLED_TOLERANCE_COUNTS = 30;
+    constexpr long MOVE_MAX_COAST_COUNTS = 40;
+    constexpr unsigned long MOVE_QUIET_MS = 80;
+    constexpr unsigned long MOVE_SETTLE_TIMEOUT_MS = 400;
     constexpr long MOVE_MIN_PROGRESS_COUNTS = 5;
     constexpr long MOVE_DECEL_WINDOW_COUNTS = 50;
     constexpr unsigned long MOVE_STALL_TIME_MS = 500;

@@ -27,6 +27,9 @@ namespace
     long moveTarget = 0;
     long lastProgressPosition = 0;
     bool trackingMove = false;
+    bool moveSettling = false;
+    unsigned long outputDisabledAt = 0;
+    long cutoffPosition = 0;
     enum class MotionMode : uint8_t { Normal, CommissioningJog, TravelSurvey };
     MotionMode motionMode = MotionMode::Normal;
     unsigned long lastCommunication = 0;
@@ -141,6 +144,7 @@ namespace
     void startMove(long target, uint8_t sequence, unsigned long now,
                    bool fromTracking, MotionMode mode = MotionMode::Normal)
     {
+        moveSettling = false;
         moveTarget = target;
         operationSequence = sequence;
         operationStart = now;
@@ -152,7 +156,9 @@ namespace
         motionMode = mode;
         const MotorDirection direction = target > lastProgressPosition
             ? MotorDirection::Positive : MotorDirection::Negative;
-        commandMotor(direction, Config::MOTOR_RUN_PWM, now);
+        const bool nearTarget = absoluteLong(static_cast<int64_t>(target) -
+                                             lastProgressPosition) <= Config::MOVE_DECEL_WINDOW_COUNTS;
+        commandMotor(direction, nearTarget ? Config::MOTOR_APPROACH_PWM : Config::MOTOR_RUN_PWM, now);
     }
 
     bool updateMove(unsigned long now)
@@ -171,6 +177,38 @@ namespace
         {
             latchFault(FaultCode::TravelLimit);
             return false;
+        }
+        if (moveSettling)
+        {
+            if (isMotorRunning())
+            {
+                latchFault(FaultCode::InvalidState);
+                return false;
+            }
+            if (absoluteLong(static_cast<int64_t>(position) - cutoffPosition) >
+                    Config::MOVE_MAX_COAST_COUNTS ||
+                static_cast<uint32_t>(now - outputDisabledAt) >= Config::MOVE_SETTLE_TIMEOUT_MS)
+            {
+                latchFault(FaultCode::MoveSettling);
+                return false;
+            }
+            if (position != lastProgressPosition)
+            {
+                lastProgressPosition = position;
+                lastProgressTime = now;
+            }
+            if (static_cast<uint32_t>(now - lastProgressTime) < Config::MOVE_QUIET_MS)
+                return false;
+            if (absoluteLong(static_cast<int64_t>(moveTarget) - position) >
+                    Config::MOVE_SETTLED_TOLERANCE_COUNTS)
+            {
+                latchFault(FaultCode::MoveSettling);
+                return false;
+            }
+            moveSettling = false;
+            if (!trackingMove)
+                sendPacket(Response::MoveComplete, operationSequence, position);
+            return true;
         }
         const int64_t remaining = static_cast<int64_t>(moveTarget) - position;
         const MotorDirection direction = getMotorDirection();
@@ -201,9 +239,10 @@ namespace
         if (reached)
         {
             stopMotor();
-            if (!trackingMove)
-                sendPacket(Response::MoveComplete, operationSequence, position);
-            return true;
+            moveSettling = true;
+            outputDisabledAt = lastProgressTime = now;
+            cutoffPosition = lastProgressPosition = position;
+            return false;
         }
         if (!isMotorRunning())
         {
@@ -322,6 +361,7 @@ void initialiseStateMachine(bool sensorInitialised, unsigned long now)
     operationSequence = 0;
     operationCommand = 0;
     moveTarget = 0;
+    moveSettling = false;
     observedPosition = getEncoderPosition();
     recentDisplacement = 0;
     transitions = faultOccurrences = 0;

@@ -31,6 +31,7 @@ enum class FaultCode : uint8_t
     CommunicationTimeout = 0x26,
     InvalidState = 0x27,
     EncoderDiscontinuity = 0x28,
+    MoveSettling = 0x29,
     SensorTimeout = 0x30,
     TrackingAtLimit = 0x31,
     TrackingDiverging = 0x32

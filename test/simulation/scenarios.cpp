@@ -443,6 +443,45 @@ int main(int argc, char** argv)
         encoderOverflow = !encoderPositionCanStep(INT32_MAX, 1);
         tick(10);
         expectFault(FaultCode::EncoderDiscontinuity);
+    } else if (!std::strcmp(test, "settling") ||
+               !std::strcmp(test, "stop-settling") ||
+               !std::strcmp(test, "coast-fault") ||
+               !std::strcmp(test, "settle-timeout") ||
+               !std::strcmp(test, "lease-settling")) {
+        testBeginMove(-100, now);
+        assert(pwm > 0);
+        setEncoderPosition(-95);
+        tick(50);
+        assert(pwm == 0 && getLifterState() == LifterState::Moving && tx.empty());
+        assert(requestHoming(3, now) == RequestResult::Busy);
+        if (!std::strcmp(test, "coast-fault")) {
+            setEncoderPosition(-150);
+            tick(75);
+            expectFault(FaultCode::MoveSettling);
+        } else if (!std::strcmp(test, "settle-timeout")) {
+            for (unsigned i = 1; i <= 8; ++i) {
+                setEncoderPosition(-95 - static_cast<long>(i));
+                tick(50 + 50 * i);
+            }
+            expectFault(FaultCode::MoveSettling);
+        } else if (!std::strcmp(test, "lease-settling")) {
+            renewCommunication(now - 1480U);
+            tick(70);
+            expectFault(FaultCode::CommunicationTimeout);
+        } else if (!std::strcmp(test, "stop-settling")) {
+            requestStop();
+            tick(170);
+            assert(pwm == 0 && getLifterState() == LifterState::Idle && tx.empty());
+        } else {
+            setEncoderPosition(-117);
+            tick(90);
+            tick(169);
+            assert(tx.empty() && pwm == 0);
+            tick(170);
+            const Packet complete = readResponse();
+            assert(complete.command == static_cast<uint8_t>(Response::MoveComplete));
+            assert(complete.value == -117 && pwm == 0 && getLifterState() == LifterState::Idle);
+        }
     } else if (!std::strcmp(test, "bounds")) {
         setEncoderPosition(-Config::TRAVEL_MAX_COUNTS - 100);
         testBeginMove(Config::TRAVEL_MIN_COUNTS, now);
